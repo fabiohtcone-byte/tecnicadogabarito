@@ -46,11 +46,12 @@ async function startServer() {
       });
 
       const promptText = `Você é um extrator preciso de gabaritos de provas e simulados (Técnica do Gabarito).
-Analise o documento/imagem/texto enviado e extraia o gabarito das questões de 1 a 70 (Q01 a Q70).
-Para cada questão encontrada (1 a 70):
+Analise o documento/imagem/texto enviado e extraia o gabarito de TODAS as questões encontradas, PRESERVANDO EXATAMENTE o número original de cada questão exibido no gabarito (por exemplo, se o gabarito for das questões 21 a 70, retorne question: 21 até question: 70, sem renumerar para 1).
+Para cada questão encontrada (números de 1 a 200):
+- Identifique o número exato da questão conforme aparece no gabarito.
 - Identifique a letra correta do gabarito (A, B, C, D ou E).
 - Caso a imagem ou PDF também mostre anotações de traços verticais (dúvidas) ou cruzes (eliminadas) em alguma questão, liste as letras com traço vertical em "verticalStrokes" e as letras com cruz em "crosses".
-- Se for um gabarito oficial tradicional (ex: 1-A, 2-C, 3-B... ou tabela de respostas), defina a letra correspondente em "answer" (A, B, C, D ou E).`;
+- Se for um gabarito oficial tradicional (ex: 1-A, 2-C, 3-B... ou 21-B, 22-A... ou tabela de respostas), defina a letra correspondente em "answer" (A, B, C, D ou E).`;
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
 
@@ -81,13 +82,13 @@ Para cada questão encontrada (1 a 70):
             properties: {
               items: {
                 type: Type.ARRAY,
-                description: 'Lista de questões extraídas (de 1 a 70).',
+                description: 'Lista de questões extraídas preservando a numeração original do gabarito (1 a 200).',
                 items: {
                   type: Type.OBJECT,
                   properties: {
                     question: {
                       type: Type.INTEGER,
-                      description: 'Número da questão (1 a 70).',
+                      description: 'Número exato da questão conforme o gabarito (1 a 200).',
                     },
                     answer: {
                       type: Type.STRING,

@@ -17,15 +17,16 @@ export interface ExtractedItem {
 }
 
 export const MAX_SUPPORTED_QUESTIONS = 70;
+export const MAX_QUESTION_NUMBER = 200;
 
 /**
  * Analisa texto extraído de um PDF, OCR de Imagem ou texto colado
- * para identificar o gabarito das questões 1 até maxQuestions (padrão 70) (A, B, C, D ou E).
- * Evita falsos positivos em títulos como "EDITAL Nº 2" ou "1 a 28".
+ * para identificar o gabarito das questões (números de 1 até maxQuestionNumber, padrão 200) (A, B, C, D ou E).
+ * Preserva o número exato de cada questão (ex: 21 a 70) e evita falsos positivos em títulos como "EDITAL Nº 2" ou "1 a 28".
  */
 export function parseGabaritoText(
   rawText: string,
-  maxQuestions: number = MAX_SUPPORTED_QUESTIONS
+  maxQuestionNumber: number = MAX_QUESTION_NUMBER
 ): ExtractedItem[] {
   const normalized = rawText
     .replace(/\r\n/g, '\n')
@@ -44,18 +45,20 @@ export function parseGabaritoText(
     .replace(/\b4O\b/gi, '40')
     .replace(/\b5O\b/gi, '50')
     .replace(/\b6O\b/gi, '60')
-    .replace(/\b7O\b/gi, '70');
+    .replace(/\b7O\b/gi, '70')
+    .replace(/\b8O\b/gi, '80')
+    .replace(/\b9O\b/gi, '90');
 
   // 1) Padrão explícito com separador obrigatório (-, ., :, =, ), |):
-  // Ex: "1 - E", "2 - B", "21 - C", "70 - D", "Q01: C", "1) E"
+  // Ex: "21 - B", "46 - A", "70 - E", "Q01: C", "1) E"
   const strictMap = new Map<number, string>();
   const strictSeparatorRegex =
-    /(?:Q(?:UEST[ÃA]O)?\.?\s*)?\b0?([1-9]|[1-6][0-9]|70)\b\s*[\.\-\:\=\)\|]+\s*\b([A-E])\b/gi;
+    /(?:Q(?:UEST[ÃA]O)?\.?\s*)?\b0?([1-9]|[1-9][0-9]|1[0-9]{2}|200)\b\s*[\.\-\:\=\)\|]+\s*\b([A-E])\b/gi;
   let match: RegExpExecArray | null;
   while ((match = strictSeparatorRegex.exec(normalized)) !== null) {
     const qNum = parseInt(match[1], 10);
     const letter = match[2].toUpperCase();
-    if (qNum >= 1 && qNum <= maxQuestions && !strictMap.has(qNum)) {
+    if (qNum >= 1 && qNum <= maxQuestionNumber && !strictMap.has(qNum)) {
       strictMap.set(qNum, letter);
     }
   }
@@ -63,20 +66,18 @@ export function parseGabaritoText(
   // 2) Padrão com espaço simples, exigindo que a letra seja MAIÚSCULA (A-E)
   const spaceMap = new Map<number, string>(strictMap);
   const uppercaseSpaceRegex =
-    /(?:Q(?:UEST[ÃA]O)?\.?\s*)?\b0?([1-9]|[1-6][0-9]|70)\b[\.\-\:\=\)\|\s]{1,4}\b([A-E])\b/g;
+    /(?:Q(?:UEST[ÃA]O)?\.?\s*)?\b0?([1-9]|[1-9][0-9]|1[0-9]{2}|200)\b[\.\-\:\=\)\|\s]{1,4}\b([A-E])\b/g;
   while ((match = uppercaseSpaceRegex.exec(normalized)) !== null) {
     const qNum = parseInt(match[1], 10);
     const letter = match[2];
-    if (qNum >= 1 && qNum <= maxQuestions && !spaceMap.has(qNum)) {
+    if (qNum >= 1 && qNum <= maxQuestionNumber && !spaceMap.has(qNum)) {
       spaceMap.set(qNum, letter);
     }
   }
 
   // 3) Padrão de tabela horizontal de gabarito (múltiplas linhas de números seguidas de linhas de letras):
-  // Linha 1: 1  2  3  ... 20
-  // Linha 2: E  E  B  ... D
-  // Linha 3: 21 22 23 ... 40
-  // Linha 4: B  E  C  ... C
+  // Linha 1: 21 22 23 ... 40
+  // Linha 2: B  E  C  ... C
   const tableMap = new Map<number, string>();
   const lines = normalized
     .split('\n')
@@ -84,21 +85,20 @@ export function parseGabaritoText(
     .filter((l) => l.length > 0);
 
   for (let i = 0; i < lines.length - 1; i++) {
-    const nums = lines[i].match(/\b0?([1-9]|[1-6][0-9]|70)\b/g);
+    const nums = lines[i].match(/\b0?([1-9]|[1-9][0-9]|1[0-9]{2}|200)\b/g);
     const lets = lines[i + 1].toUpperCase().match(/\b[A-E]\b/g);
     if (nums && lets && nums.length >= 3 && lets.length >= Math.min(nums.length, 3)) {
       const pairCount = Math.min(nums.length, lets.length);
       for (let idx = 0; idx < pairCount; idx++) {
         const qNum = parseInt(nums[idx], 10);
         const letter = lets[idx];
-        if (qNum >= 1 && qNum <= maxQuestions && letter) {
+        if (qNum >= 1 && qNum <= maxQuestionNumber && letter) {
           tableMap.set(qNum, letter);
         }
       }
     }
   }
 
-  // Escolhe o mapa que identificou mais questões válidas (ou combina quando apropriado)
   let bestMap = strictMap;
   if (tableMap.size > bestMap.size) {
     bestMap = tableMap;
@@ -125,7 +125,7 @@ export function parseGabaritoText(
     standaloneLetters.length <= 75
   ) {
     const items: ExtractedItem[] = [];
-    standaloneLetters.slice(0, maxQuestions).forEach((ans, idx) => {
+    standaloneLetters.slice(0, MAX_SUPPORTED_QUESTIONS).forEach((ans, idx) => {
       items.push({ question: idx + 1, answer: ans });
     });
     return items;
@@ -166,11 +166,12 @@ function sortPdfTextItemsVisually(items: Array<{ str: string; x: number; y: numb
 }
 
 /**
- * Extrai o gabarito das questões (até 70) de um arquivo PDF diretamente no navegador usando pdfjs-dist.
+ * Extrai o gabarito de um arquivo PDF diretamente no navegador usando pdfjs-dist,
+ * preservando a numeração real das questões (ex: 1..70 ou 21..70).
  */
 export async function extractGabaritoFromPdfLocal(
   file: File,
-  maxQuestions: number = MAX_SUPPORTED_QUESTIONS
+  maxQuestionNumber: number = MAX_QUESTION_NUMBER
 ): Promise<ExtractedItem[]> {
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -195,13 +196,13 @@ export async function extractGabaritoFromPdfLocal(
     const pageOrderedText = sortPdfTextItemsVisually(positionedItems);
     fullText += pageOrderedText + '\n';
 
-    const currentParsed = parseGabaritoText(fullText, maxQuestions);
-    if (currentParsed.length >= maxQuestions) {
+    const currentParsed = parseGabaritoText(fullText, maxQuestionNumber);
+    if (currentParsed.length >= MAX_SUPPORTED_QUESTIONS) {
       return currentParsed;
     }
   }
 
-  const parsedFromText = parseGabaritoText(fullText, maxQuestions);
+  const parsedFromText = parseGabaritoText(fullText, maxQuestionNumber);
   if (parsedFromText.length > 0) {
     return parsedFromText;
   }
@@ -216,37 +217,50 @@ export async function extractGabaritoFromPdfLocal(
   if (ctx) {
     await firstPage.render({ canvasContext: ctx, viewport, canvas }).promise;
     const dataUrl = canvas.toDataURL('image/png');
-    return extractGabaritoFromImageLocal(dataUrl, maxQuestions);
+    return extractGabaritoFromImageLocal(dataUrl, maxQuestionNumber);
   }
 
   return [];
 }
 
 /**
- * Analisa uma imagem de gabarito (tabela horizontal em blocos de questões, texto via OCR ou grade 10x5).
+ * Analisa uma imagem de gabarito:
+ * 1) Tabela horizontal em blocos (ex: 1..20, 21..40, 41..60)
+ * 2) Lista vertical em colunas (ex: 21 - B | 46 - A até 70 - E)
+ * 3) OCR via Tesseract.js
+ * 4) Grade visual 10x5 com círculos vermelhos
  */
 export async function extractGabaritoFromImageLocal(
   source: File | string,
-  maxQuestions: number = MAX_SUPPORTED_QUESTIONS
+  maxQuestionNumber: number = MAX_QUESTION_NUMBER
 ): Promise<ExtractedItem[]> {
-  // 1) Tenta primeiro o leitor estrutural de tabelas de gabarito (ex: tabelas de 20 colunas x 3 blocos = 60 questões, imune a marcações em vermelho e bordas)
-  const tableGridItems = await detectHorizontalTableGabarito(source, maxQuestions);
+  // 1) Tenta primeiro o leitor estrutural de tabelas horizontais (ex: quadros de 20 colunas)
+  const tableGridItems = await detectHorizontalTableGabarito(source, maxQuestionNumber);
   if (tableGridItems.length >= 5) {
     return tableGridItems;
   }
 
-  // 2) Tenta OCR via Tesseract.js
+  // 2) Tenta o leitor estrutural de listas verticais em colunas (ex: "21 - B | 46 - A", com ou sem linhas zebradas)
+  const verticalColumnItems = await detectVerticalColumnsGabarito(source, maxQuestionNumber);
+  if (verticalColumnItems.length >= 5) {
+    return verticalColumnItems;
+  }
+
+  // 3) Tenta OCR via Tesseract.js
   const result = await Tesseract.recognize(source, 'por+eng');
   const ocrText = result.data.text || '';
-  const parsed = parseGabaritoText(ocrText, maxQuestions);
-  if (parsed.length >= tableGridItems.length && parsed.length > 0) {
+  const parsed = parseGabaritoText(ocrText, maxQuestionNumber);
+  if (parsed.length >= Math.max(tableGridItems.length, verticalColumnItems.length) && parsed.length > 0) {
     return parsed;
+  }
+  if (verticalColumnItems.length > 0) {
+    return verticalColumnItems;
   }
   if (tableGridItems.length > 0) {
     return tableGridItems;
   }
 
-  // 3) Tenta detectar círculos vermelhos em grade 10x5
+  // 4) Tenta detectar círculos vermelhos em grade 10x5
   const visualItems = await detectVisualGridAnswers(source);
   if (visualItems.length > 0) {
     return visualItems;
@@ -256,61 +270,59 @@ export async function extractGabaritoFromImageLocal(
 }
 
 const ANSWER_LETTERS: ReadonlyArray<'A' | 'B' | 'C' | 'D' | 'E'> = ['A', 'B', 'C', 'D', 'E'];
+const DIGIT_CHARS: ReadonlyArray<string> = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
-interface LetterTemplateSet {
-  letter: 'A' | 'B' | 'C' | 'D' | 'E';
+interface CharTemplateSet<T extends string> {
+  char: T;
   patches: Float32Array[];
 }
 
-let cachedLetterTemplates: LetterTemplateSet[] | null = null;
+let cachedLetterTemplates: CharTemplateSet<'A' | 'B' | 'C' | 'D' | 'E'>[] | null = null;
+let cachedDigitTemplates: CharTemplateSet<string>[] | null = null;
 
 /**
  * Identifica apenas anotações coloridas (caneta vermelha, cabeçalho azul, marca-texto verde)
  * sem apagar pixels escuros de texto renderizado com ClearType (subpixel anti-aliasing).
  */
 function isColoredAnnotation(r: number, g: number, b: number): boolean {
-  // Traços/círculos em vermelho/magenta (canal R alto e muito acima de G e B)
   if (r > 115 && r - g > 45 && r - b > 45) return true;
-  // Faixas ou caneta azul (canal B alto e muito acima de R)
   if (b > 95 && b - r > 40) return true;
-  // Caneta verde
   if (g > 115 && g - r > 45 && g - b > 45) return true;
   return false;
 }
 
-/**
- * Encontra a caixa delimitadora (bounding box) do componente conectado principal da letra
- * mais próximo ao centro da célula, ignorando artefatos nas bordas (ex: setas ou traços externos).
- */
-function findPrimaryLetterBox(
+interface PixelComponent {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  count: number;
+  sumX: number;
+  sumY: number;
+}
+
+function extractConnectedComponents(
   inkGrid: Float32Array,
   gridW: number,
   x0: number,
   y0: number,
   x1: number,
-  y1: number
-): { minX: number; maxX: number; minY: number; maxY: number } | null {
+  y1: number,
+  threshold: number = 0.28,
+  minPixels: number = 6
+): PixelComponent[] {
   const cw = x1 - x0 + 1;
   const ch = y1 - y0 + 1;
-  if (cw < 4 || ch < 5) return null;
+  if (cw < 2 || ch < 3) return [];
 
   const visited = new Uint8Array(cw * ch);
-  const cx = (x0 + x1) / 2;
-  const cy = (y0 + y1) / 2;
-  const comps: Array<{
-    minX: number;
-    maxX: number;
-    minY: number;
-    maxY: number;
-    count: number;
-    score: number;
-  }> = [];
+  const comps: PixelComponent[] = [];
 
   for (let ly = 0; ly < ch; ly++) {
     for (let lx = 0; lx < cw; lx++) {
       const lIdx = ly * cw + lx;
       if (visited[lIdx]) continue;
-      if (inkGrid[(y0 + ly) * gridW + (x0 + lx)] <= 0.28) continue;
+      if (inkGrid[(y0 + ly) * gridW + (x0 + lx)] <= threshold) continue;
 
       const queue: number[] = [lIdx];
       visited[lIdx] = 1;
@@ -344,7 +356,7 @@ function findPrimaryLetterBox(
             const ny = curY + dy;
             if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
             const nIdx = ny * cw + nx;
-            if (!visited[nIdx] && inkGrid[(y0 + ny) * gridW + (x0 + nx)] > 0.28) {
+            if (!visited[nIdx] && inkGrid[(y0 + ny) * gridW + (x0 + nx)] > threshold) {
               visited[nIdx] = 1;
               queue.push(nIdx);
             }
@@ -352,22 +364,53 @@ function findPrimaryLetterBox(
         }
       }
 
-      if (count >= 6) {
-        const distNorm = Math.hypot((sumX / count - cx) / cw, (sumY / count - cy) / ch);
-        const score = count / (1 + distNorm * 4);
-        comps.push({ minX, maxX, minY, maxY, count, score });
+      if (count >= minPixels) {
+        comps.push({ minX, maxX, minY, maxY, count, sumX, sumY });
       }
     }
   }
 
-  if (comps.length === 0) return null;
-  comps.sort((a, b) => b.score - a.score);
-  const primary = { ...comps[0] };
+  return comps;
+}
 
-  // Mescla pequenos traços próximos (ex: curva anti-aliased levemente separada) ao corpo da letra
+/**
+ * Encontra a caixa delimitadora (bounding box) do componente conectado principal da letra
+ * mais próximo ao centro da célula, ignorando artefatos nas bordas (ex: setas ou traços externos).
+ */
+function findPrimaryLetterBox(
+  inkGrid: Float32Array,
+  gridW: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): { minX: number; maxX: number; minY: number; maxY: number } | null {
+  const cw = x1 - x0 + 1;
+  const ch = y1 - y0 + 1;
+  if (cw < 4 || ch < 5) return null;
+
+  const rawComps = extractConnectedComponents(inkGrid, gridW, x0, y0, x1, y1, 0.28, 6);
+  if (rawComps.length === 0) return null;
+
+  const cx = (x0 + x1) / 2;
+  const cy = (y0 + y1) / 2;
+  const scored = rawComps
+    .map((c) => {
+      const distNorm = Math.hypot((c.sumX / c.count - cx) / cw, (c.sumY / c.count - cy) / ch);
+      return { ...c, score: c.count / (1 + distNorm * 4) };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const primary = {
+    minX: scored[0].minX,
+    maxX: scored[0].maxX,
+    minY: scored[0].minY,
+    maxY: scored[0].maxY,
+  };
+
   const mergeMargin = Math.max(2, Math.round(cw * 0.05));
-  for (let i = 1; i < comps.length; i++) {
-    const c = comps[i];
+  for (let i = 1; i < scored.length; i++) {
+    const c = scored[i];
     const nearX = c.minX <= primary.maxX + mergeMargin && c.maxX >= primary.minX - mergeMargin;
     const nearY = c.minY <= primary.maxY + mergeMargin && c.maxY >= primary.minY - mergeMargin;
     if (nearX && nearY) {
@@ -383,48 +426,21 @@ function findPrimaryLetterBox(
 }
 
 /**
- * Reamostra o caractere detectado para uma grade normalizada 16x16 (média 0, norma 1)
- * para comparação via Correlação Cruzada Normalizada (NCC).
+ * Reamostra uma caixa delimitadora específica para grade normalizada 16x16 (média 0, norma 1).
  */
-function extractNormalizedGlyphPatch(
+function extractPatchFromBox(
   inkGrid: Float32Array,
   gridW: number,
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  size: number = 16,
-  useConnectedComponent: boolean = true
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  size: number = 16
 ): Float32Array | null {
-  let box: { minX: number; maxX: number; minY: number; maxY: number } | null = null;
-
-  if (useConnectedComponent) {
-    box = findPrimaryLetterBox(inkGrid, gridW, x0, y0, x1, y1);
-  } else {
-    let minX = x1;
-    let maxX = x0;
-    let minY = y1;
-    let maxY = y0;
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        if (inkGrid[y * gridW + x] > 0.28) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
-      }
-    }
-    if (maxX > minX + 2 && maxY > minY + 3) {
-      box = { minX, maxX, minY, maxY };
-    }
-  }
-
-  if (!box) return null;
-
-  const { minX, maxX, minY, maxY } = box;
   const bw = maxX - minX + 1;
   const bh = maxY - minY + 1;
+  if (bw < 2 || bh < 4) return null;
+
   const patch = new Float32Array(size * size);
 
   for (let py = 0; py < size; py++) {
@@ -467,19 +483,51 @@ function extractNormalizedGlyphPatch(
   return patch;
 }
 
-/**
- * Gera e mantém em cache modelos (templates) 16x16 das letras A, B, C, D e E
- * em múltiplas famílias tipográficas (sans-serif negrito/normal e serifado).
- */
-function getLetterTemplates(): LetterTemplateSet[] {
-  if (cachedLetterTemplates) return cachedLetterTemplates;
+function extractNormalizedGlyphPatch(
+  inkGrid: Float32Array,
+  gridW: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  size: number = 16,
+  useConnectedComponent: boolean = true
+): Float32Array | null {
+  let box: { minX: number; maxX: number; minY: number; maxY: number } | null = null;
 
+  if (useConnectedComponent) {
+    box = findPrimaryLetterBox(inkGrid, gridW, x0, y0, x1, y1);
+  } else {
+    let minX = x1;
+    let maxX = x0;
+    let minY = y1;
+    let maxY = y0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        if (inkGrid[y * gridW + x] > 0.28) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX > minX + 1 && maxY > minY + 3) {
+      box = { minX, maxX, minY, maxY };
+    }
+  }
+
+  if (!box) return null;
+  return extractPatchFromBox(inkGrid, gridW, box.minX, box.minY, box.maxX, box.maxY, size);
+}
+
+function buildCharTemplates<T extends string>(chars: ReadonlyArray<T>): CharTemplateSet<T>[] {
   const fontSpecs = [
     'bold 46px Arial, Helvetica, sans-serif',
     '46px Arial, Helvetica, sans-serif',
     'bold 46px Calibri, "Segoe UI", Roboto, sans-serif',
+    '46px Calibri, "Segoe UI", Roboto, sans-serif',
     'bold 46px Georgia, "Times New Roman", serif',
-    '46px Georgia, "Times New Roman", serif',
   ];
 
   const canvas = document.createElement('canvas');
@@ -489,9 +537,8 @@ function getLetterTemplates(): LetterTemplateSet[] {
   const ctx = canvas.getContext('2d');
   if (!ctx) return [];
 
-  const sets: LetterTemplateSet[] = [];
-
-  for (const letter of ANSWER_LETTERS) {
+  const sets: CharTemplateSet<T>[] = [];
+  for (const ch of chars) {
     const patches: Float32Array[] = [];
     for (const font of fontSpecs) {
       ctx.fillStyle = '#ffffff';
@@ -500,7 +547,7 @@ function getLetterTemplates(): LetterTemplateSet[] {
       ctx.font = font;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(letter, size / 2, size / 2);
+      ctx.fillText(ch, size / 2, size / 2);
 
       const data = ctx.getImageData(0, 0, size, size).data;
       const ink = new Float32Array(size * size);
@@ -512,17 +559,81 @@ function getLetterTemplates(): LetterTemplateSet[] {
       const patch = extractNormalizedGlyphPatch(ink, size, 0, 0, size - 1, size - 1, 16, false);
       if (patch) patches.push(patch);
     }
-    sets.push({ letter, patches });
+    sets.push({ char: ch, patches });
   }
-
-  cachedLetterTemplates = sets;
   return sets;
+}
+
+function getLetterTemplates(): CharTemplateSet<'A' | 'B' | 'C' | 'D' | 'E'>[] {
+  if (!cachedLetterTemplates) {
+    cachedLetterTemplates = buildCharTemplates(ANSWER_LETTERS);
+  }
+  return cachedLetterTemplates;
+}
+
+function getDigitTemplates(): CharTemplateSet<string>[] {
+  if (!cachedDigitTemplates) {
+    cachedDigitTemplates = buildCharTemplates(DIGIT_CHARS);
+  }
+  return cachedDigitTemplates;
 }
 
 function dotProduct(a: Float32Array, b: Float32Array): number {
   let sum = 0;
   for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
   return sum;
+}
+
+function matchBestTemplate<T extends string>(
+  patch: Float32Array,
+  templates: CharTemplateSet<T>[]
+): { char: T | null; score: number } {
+  let bestChar: T | null = null;
+  let bestScore = -Infinity;
+  for (const tpl of templates) {
+    for (const tp of tpl.patches) {
+      const score = dotProduct(patch, tp);
+      if (score > bestScore) {
+        bestScore = score;
+        bestChar = tpl.char;
+      }
+    }
+  }
+  return { char: bestChar, score: bestScore };
+}
+
+/**
+ * Lê um número inteiro de 1 a 3 dígitos dentro de uma caixa (usando templates NCC 0-9).
+ */
+function readNumberInBox(
+  ink: Float32Array,
+  width: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  minDigitHeight: number,
+  digitTpls: CharTemplateSet<string>[]
+): number | null {
+  const comps = extractConnectedComponents(ink, width, x0, y0, x1, y1, 0.25, 8)
+    .filter((c) => c.maxY - c.minY + 1 >= minDigitHeight)
+    .sort((a, b) => a.minX - b.minX);
+
+  if (comps.length === 0 || comps.length > 3) return null;
+
+  let numStr = '';
+  for (const dc of comps) {
+    const p = extractPatchFromBox(ink, width, dc.minX, dc.minY, dc.maxX, dc.maxY, 16);
+    if (!p) continue;
+    const m = matchBestTemplate(p, digitTpls);
+    if (m.char && m.score >= 0.42) {
+      numStr += m.char;
+    }
+  }
+
+  if (!/^\d{1,3}$/.test(numStr)) return null;
+  const val = parseInt(numStr, 10);
+  return val >= 1 && val <= MAX_QUESTION_NUMBER ? val : null;
 }
 
 /**
@@ -571,12 +682,13 @@ function normalizeVerticalGridLines(
  * Leitor estrutural de tabelas horizontais de gabarito (como quadros de 1..20, 21..40, 41..60):
  * - Amplia automaticamente imagens pequenas (ex: JPG comprimido) para leitura precisa.
  * - Detecta as linhas horizontais e verticais compartilhadas da grade (ignorando círculos vermelhos e faixas azuis).
+ * - Identifica automaticamente o número inicial de cada faixa (ex: 1, 21, 41) via votação majoritária nos dígitos.
  * - Isola a letra no centro de cada célula preservando anti-aliasing ClearType e classifica (A, B, C, D ou E)
  *   via Correlação Cruzada Normalizada (NCC) multi-fonte.
  */
 async function detectHorizontalTableGabarito(
   source: File | string,
-  maxQuestions: number
+  maxQuestionNumber: number
 ): Promise<ExtractedItem[]> {
   return new Promise((resolve) => {
     const img = new Image();
@@ -597,7 +709,6 @@ async function detectHorizontalTableGabarito(
           return;
         }
 
-        // Amplia imagens de baixa resolução (ex: prints JPG de ~860px) para evitar perda de detalhes nos caracteres
         const scale = img.width < 1400 ? Math.min(3, Math.ceil(1600 / img.width)) : 1;
         const width = img.width * scale;
         const height = img.height * scale;
@@ -619,7 +730,6 @@ async function detectHorizontalTableGabarito(
 
         const pixels = ctx.getImageData(0, 0, width, height).data;
 
-        // Mapa de intensidade de tinta escura (0 = fundo/anotação colorida, 1 = caractere preto)
         const ink = new Float32Array(width * height);
         for (let i = 0; i < width * height; i++) {
           const r = pixels[i * 4];
@@ -633,7 +743,6 @@ async function detectHorizontalTableGabarito(
           }
         }
 
-        // 1. Detecta linhas horizontais da tabela (> 40% da largura com pixels escuros não coloridos)
         const hLineRows: number[] = [];
         for (let y = 0; y < height; y++) {
           let darkCount = 0;
@@ -665,7 +774,6 @@ async function detectHorizontalTableGabarito(
           return;
         }
 
-        // 2. Encontra divisórias verticais presentes TANTO na faixa de números quanto na faixa de respostas
         const findSharedVerticalLines = (
           yTop0: number,
           yTop1: number,
@@ -716,14 +824,15 @@ async function detectHorizontalTableGabarito(
           return normalizeVerticalGridLines(vLines);
         };
 
-        const templates = getLetterTemplates();
-        if (templates.length === 0) {
+        const letterTemplates = getLetterTemplates();
+        const digitTemplates = getDigitTemplates();
+        if (letterTemplates.length === 0) {
           finish([]);
           return;
         }
 
         const extracted: ExtractedItem[] = [];
-        let currentQuestion = 1;
+        let fallbackQuestion = 1;
 
         for (let i = 0; i < hLines.length - 2; i++) {
           const vLines = findSharedVerticalLines(
@@ -733,14 +842,55 @@ async function detectHorizontalTableGabarito(
             hLines[i + 2].start
           );
 
-          // Uma faixa dupla válida de gabarito possui pelo menos 5 colunas (6 divisórias verticais)
           if (vLines.length >= 6) {
+            const numBandStart = hLines[i].end;
+            const numBandEnd = hLines[i + 1].start;
             const answerBandStart = hLines[i + 1].end;
             const answerBandEnd = hLines[i + 2].start;
             const numCols = vLines.length - 1;
 
+            // Votação majoritária para detectar o número real da 1ª questão desta faixa (ex: 1, 21, 41...)
+            const startVotes = new Map<number, number>();
+            const minDigitH = Math.max(8, Math.floor((numBandEnd - numBandStart) * 0.28));
             for (let c = 0; c < numCols; c++) {
-              if (currentQuestion > maxQuestions) break;
+              const cellX0 = vLines[c].end;
+              const cellX1 = vLines[c + 1].start;
+              const nPadX = Math.max(2, Math.floor((cellX1 - cellX0) * 0.12));
+              const nPadY = Math.max(2, Math.floor((numBandEnd - numBandStart) * 0.14));
+              const detectedNum = readNumberInBox(
+                ink,
+                width,
+                cellX0 + nPadX,
+                numBandStart + nPadY,
+                cellX1 - nPadX,
+                numBandEnd - nPadY,
+                minDigitH,
+                digitTemplates
+              );
+              if (detectedNum !== null) {
+                const startCandidate = detectedNum - c;
+                if (startCandidate >= 1 && startCandidate <= maxQuestionNumber) {
+                  startVotes.set(startCandidate, (startVotes.get(startCandidate) || 0) + 1);
+                }
+              }
+            }
+
+            let bandStartQ = fallbackQuestion;
+            let bestVotes = 0;
+            for (const [candidate, votes] of startVotes.entries()) {
+              if (votes > bestVotes) {
+                bestVotes = votes;
+                bandStartQ = candidate;
+              }
+            }
+            if (bestVotes < 3) {
+              bandStartQ = fallbackQuestion;
+            }
+
+            for (let c = 0; c < numCols; c++) {
+              const qNum = bandStartQ + c;
+              if (qNum > maxQuestionNumber) break;
+
               const cellX0 = vLines[c].end;
               const cellX1 = vLines[c + 1].start;
               const padX = Math.max(2, Math.floor((cellX1 - cellX0) * 0.22));
@@ -758,36 +908,328 @@ async function detectHorizontalTableGabarito(
               );
 
               if (patch) {
-                let bestLetter: 'A' | 'B' | 'C' | 'D' | 'E' | null = null;
-                let bestScore = -Infinity;
-
-                for (const tpl of templates) {
-                  for (const tp of tpl.patches) {
-                    const score = dotProduct(patch, tp);
-                    if (score > bestScore) {
-                      bestScore = score;
-                      bestLetter = tpl.letter;
-                    }
-                  }
-                }
-
-                if (bestLetter && bestScore >= 0.36) {
+                const match = matchBestTemplate(patch, letterTemplates);
+                if (match.char && match.score >= 0.36) {
                   extracted.push({
-                    question: currentQuestion,
-                    answer: bestLetter,
+                    question: qNum,
+                    answer: match.char,
                   });
                 }
               }
-
-              currentQuestion++;
             }
 
-            // Avança para depois desta faixa dupla (linha de número + linha de letra)
+            fallbackQuestion = bandStartQ + numCols;
             i += 1;
           }
         }
 
         finish(extracted);
+      } catch {
+        finish([]);
+      }
+    };
+
+    img.onerror = () => finish([]);
+    img.src = typeof source === 'string' ? source : (createdObjectUrl as string);
+  });
+}
+
+/**
+ * Leitor estrutural de listas verticais de gabarito em colunas (ex: "21 - B | 46 - A" até "70 - E"),
+ * com suporte a linhas zebradas (fundo alternado azul/branco) e adaptação automática da numeração real das questões.
+ */
+async function detectVerticalColumnsGabarito(
+  source: File | string,
+  maxQuestionNumber: number
+): Promise<ExtractedItem[]> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const createdObjectUrl = typeof source === 'string' ? null : URL.createObjectURL(source);
+
+    const finish = (items: ExtractedItem[]) => {
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
+      }
+      resolve(items);
+    };
+
+    img.onload = () => {
+      try {
+        if (img.width < 60 || img.height < 100) {
+          finish([]);
+          return;
+        }
+
+        // Amplia imagens estreitas (ex: 163x662) para ~3x visando nitidez máxima no NCC
+        const scale = img.width < 450 ? 3 : img.width < 900 ? 2 : 1;
+        const width = img.width * scale;
+        const height = img.height * scale;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish([]);
+          return;
+        }
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+
+        // 1) Calcula grade de luminância
+        const lumGrid = new Uint8Array(width * height);
+        for (let i = 0; i < width * height; i++) {
+          lumGrid[i] = Math.round(
+            0.299 * pixels[i * 4] + 0.587 * pixels[i * 4 + 1] + 0.114 * pixels[i * 4 + 2]
+          );
+        }
+
+        // 2) Detecta e remove linhas contínuas de borda vertical (ex: borda lateral da tabela no meio da imagem com margem extra)
+        const isVBorder = new Uint8Array(width);
+        for (let x = 0; x < width; x++) {
+          let dark = 0;
+          for (let y = 0; y < height; y++) {
+            if (lumGrid[y * width + x] < 165) dark++;
+          }
+          if (dark > height * 0.55) {
+            for (let dx = -scale; dx <= scale; dx++) {
+              if (x + dx >= 0 && x + dx < width) isVBorder[x + dx] = 1;
+            }
+          }
+        }
+
+        // 3) Detecta e remove linhas contínuas de borda horizontal (ex: topo/base da tabela)
+        const isHBorder = new Uint8Array(height);
+        for (let y = 0; y < height; y++) {
+          let dark = 0;
+          for (let x = 0; x < width; x++) {
+            if (!isVBorder[x] && lumGrid[y * width + x] < 165) dark++;
+          }
+          if (dark > width * 0.35) {
+            for (let dy = -scale; dy <= scale; dy++) {
+              if (y + dy >= 0 && y + dy < height) isHBorder[y + dy] = 1;
+            }
+          }
+        }
+
+        // 4) Normalização por luminância de fundo em janela horizontal local (remove listras zebradas azuis/cinzas mesmo com margem branca lateral)
+        const ink = new Float32Array(width * height);
+        const winR = 22 * scale;
+        for (let y = 0; y < height; y++) {
+          if (isHBorder[y]) continue;
+          for (let x = 0; x < width; x++) {
+            if (isVBorder[x]) continue;
+            const i = (y * width + x) * 4;
+            const r = pixels[i];
+            const g = pixels[i + 1];
+            const b = pixels[i + 2];
+            if (
+              (r > 115 && r - g > 45 && r - b > 45) ||
+              (g > 115 && g - r > 45 && g - b > 45)
+            ) {
+              ink[y * width + x] = 0;
+              continue;
+            }
+            const x0 = Math.max(0, x - winR);
+            const x1 = Math.min(width - 1, x + winR);
+            const samples: number[] = [];
+            for (let sx = x0; sx <= x1; sx += scale) {
+              if (!isVBorder[sx]) samples.push(lumGrid[y * width + sx]);
+            }
+            samples.sort((a, b) => a - b);
+            const bg = samples.length
+              ? Math.max(160, samples[Math.floor(samples.length * 0.75)])
+              : 240;
+            const lum = lumGrid[y * width + x];
+            const diff = bg - lum;
+            ink[y * width + x] = diff > 22 ? Math.min(1, (diff - 16) / (bg * 0.72)) : 0;
+          }
+        }
+
+        const borderPad = Math.max(3, 2 * scale);
+        const rowInk = new Int32Array(height);
+        const colInk = new Int32Array(width);
+
+        for (let y = borderPad; y < height - borderPad; y++) {
+          for (let x = borderPad; x < width - borderPad; x++) {
+            if (ink[y * width + x] > 0.3) {
+              rowInk[y]++;
+              colInk[x]++;
+            }
+          }
+        }
+
+        // Detecta faixas horizontais correspondentes às linhas de texto
+        const rawRows: Array<{ start: number; end: number }> = [];
+        for (let y = borderPad; y < height - borderPad; y++) {
+          if (rowInk[y] >= Math.max(3, 2 * scale)) {
+            if (!rawRows.length || y - rawRows[rawRows.length - 1].end > 2 * scale) {
+              rawRows.push({ start: y, end: y });
+            } else {
+              rawRows[rawRows.length - 1].end = y;
+            }
+          }
+        }
+
+        const textRows = rawRows.filter((r) => r.end - r.start + 1 >= 5 * scale);
+        if (textRows.length < 4) {
+          finish([]);
+          return;
+        }
+
+        // Detecta faixas verticais correspondentes às colunas (número, hífen opcional, letra)
+        const rawCols: Array<{ start: number; end: number }> = [];
+        const minColInk = Math.max(10, textRows.length * 2);
+        for (let x = borderPad; x < width - borderPad; x++) {
+          if (colInk[x] >= minColInk) {
+            if (!rawCols.length || x - rawCols[rawCols.length - 1].end > 2 * scale) {
+              rawCols.push({ start: x, end: x });
+            } else {
+              rawCols[rawCols.length - 1].end = x;
+            }
+          }
+        }
+
+        if (rawCols.length < 2) {
+          finish([]);
+          return;
+        }
+
+        // Agrupa colunas em blocos de (coluna de número, [separador "-"], coluna de letra)
+        const isDashColumn = (c: { start: number; end: number }) =>
+          c.end - c.start + 1 <= 5 * scale;
+
+        const colGroups: Array<Array<{ start: number; end: number }>> = [];
+        let curGroup: Array<{ start: number; end: number }> = [];
+        for (const c of rawCols) {
+          const isDash = isDashColumn(c);
+          if (curGroup.length === 0) {
+            curGroup.push(c);
+          } else {
+            const nonDashCount = curGroup.filter((g) => !isDashColumn(g)).length;
+            if (nonDashCount >= 2 && !isDash) {
+              colGroups.push(curGroup);
+              curGroup = [c];
+            } else {
+              curGroup.push(c);
+            }
+          }
+        }
+        if (curGroup.length > 0) {
+          colGroups.push(curGroup);
+        }
+
+        const letterTemplates = getLetterTemplates();
+        const digitTemplates = getDigitTemplates();
+        if (letterTemplates.length === 0 || digitTemplates.length === 0) {
+          finish([]);
+          return;
+        }
+
+        const extractedMap = new Map<number, string>();
+        let fallbackNextStart = 1;
+
+        for (const grp of colGroups) {
+          const nonDash = grp.filter((g) => !isDashColumn(g));
+          if (nonDash.length < 2) continue;
+
+          const numCol = nonDash[0];
+          const letCol = nonDash[nonDash.length - 1];
+
+          const votes = new Map<number, number>();
+          const rowAnswers: Array<string | null> = [];
+          const minDigitH = Math.max(6, 4 * scale);
+
+          for (let rIdx = 0; rIdx < textRows.length; rIdx++) {
+            const r = textRows[rIdx];
+            const y0 = Math.max(0, r.start - 2 * scale);
+            const y1 = Math.min(height - 1, r.end + 2 * scale);
+
+            const detectedNum = readNumberInBox(
+              ink,
+              width,
+              Math.max(0, numCol.start - 2 * scale),
+              y0,
+              Math.min(width - 1, numCol.end + 2 * scale),
+              y1,
+              minDigitH,
+              digitTemplates
+            );
+
+            if (detectedNum !== null) {
+              const startCandidate = detectedNum - rIdx;
+              if (startCandidate >= 1 && startCandidate <= maxQuestionNumber) {
+                votes.set(startCandidate, (votes.get(startCandidate) || 0) + 1);
+              }
+            }
+
+            // Caixa delimitadora da letra na célula de resposta
+            const lx0 = Math.max(0, letCol.start - 2 * scale);
+            const lx1 = Math.min(width - 1, letCol.end + 2 * scale);
+            let minX = width;
+            let maxX = 0;
+            let minY = height;
+            let maxY = 0;
+            for (let y = y0; y <= y1; y++) {
+              for (let x = lx0; x <= lx1; x++) {
+                if (ink[y * width + x] > 0.25) {
+                  if (x < minX) minX = x;
+                  if (x > maxX) maxX = x;
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
+              }
+            }
+
+            let letter: string | null = null;
+            if (maxX > minX + 2 && maxY > minY + 4) {
+              const patch = extractPatchFromBox(ink, width, minX, minY, maxX, maxY, 16);
+              if (patch) {
+                const match = matchBestTemplate(patch, letterTemplates);
+                if (match.char && match.score >= 0.3) {
+                  letter = match.char;
+                }
+              }
+            }
+            rowAnswers.push(letter);
+          }
+
+          let winningStart = fallbackNextStart;
+          let maxVotes = 0;
+          for (const [candidate, count] of votes.entries()) {
+            if (count > maxVotes) {
+              maxVotes = count;
+              winningStart = candidate;
+            }
+          }
+
+          if (maxVotes < 2 && extractedMap.size === 0) {
+            // Se não conseguiu identificar com confiança o número inicial do bloco, ignora este bloco
+            continue;
+          }
+
+          rowAnswers.forEach((ans, idx) => {
+            const qNum = winningStart + idx;
+            if (ans && qNum >= 1 && qNum <= maxQuestionNumber) {
+              extractedMap.set(qNum, ans);
+            }
+          });
+
+          fallbackNextStart = winningStart + textRows.length;
+        }
+
+        const results = Array.from(extractedMap.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([question, answer]) => ({ question, answer }));
+
+        finish(results);
       } catch {
         finish([]);
       }
@@ -805,6 +1247,15 @@ async function detectVisualGridAnswers(source: File | string): Promise<Extracted
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
+    const createdObjectUrl = typeof source === 'string' ? null : URL.createObjectURL(source);
+
+    const finish = (items: ExtractedItem[]) => {
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
+      }
+      resolve(items);
+    };
+
     img.onload = () => {
       try {
         const canvas = document.createElement('canvas');
@@ -812,7 +1263,7 @@ async function detectVisualGridAnswers(source: File | string): Promise<Extracted
         canvas.height = img.height;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve([]);
+          finish([]);
           return;
         }
         ctx.drawImage(img, 0, 0);
@@ -861,17 +1312,12 @@ async function detectVisualGridAnswers(source: File | string): Promise<Extracted
           }
         }
 
-        resolve(detected);
+        finish(detected);
       } catch {
-        resolve([]);
+        finish([]);
       }
     };
-    img.onerror = () => resolve([]);
-
-    if (typeof source === 'string') {
-      img.src = source;
-    } else {
-      img.src = URL.createObjectURL(source);
-    }
+    img.onerror = () => finish([]);
+    img.src = typeof source === 'string' ? source : (createdObjectUrl as string);
   });
 }

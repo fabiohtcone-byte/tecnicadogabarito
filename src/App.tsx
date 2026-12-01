@@ -20,6 +20,7 @@ import {
 import {
   ExtractedItem,
   MAX_SUPPORTED_QUESTIONS,
+  MAX_QUESTION_NUMBER,
   parseGabaritoText,
   extractGabaritoFromPdfLocal,
   extractGabaritoFromImageLocal,
@@ -29,19 +30,40 @@ type OptionLetter = 'A' | 'B' | 'C' | 'D' | 'E';
 type MarkState = 0 | 1 | 2; // 0 = vazio, 1 = traço vertical | (Dúvida), 2 = cruz + (Eliminada)
 
 const LETTERS: OptionLetter[] = ['A', 'B', 'C', 'D', 'E'];
-const MIN_QUESTIONS = 5;
+const EMPTY_OPTION_MARKS: Record<OptionLetter, MarkState> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
+const MIN_QUESTIONS = 1;
 const MAX_QUESTIONS = MAX_SUPPORTED_QUESTIONS; // 70
 const QUESTION_COUNT_OPTIONS = Array.from(
   { length: MAX_QUESTIONS - MIN_QUESTIONS + 1 },
   (_, i) => MIN_QUESTIONS + i
 );
 
+const QUESTION_RANGE_PRESETS: Array<{ label: string; start: number; end: number }> = [
+  { label: 'Q 01 a Q 10 (10)', start: 1, end: 10 },
+  { label: 'Q 01 a Q 20 (20)', start: 1, end: 20 },
+  { label: 'Q 01 a Q 30 (30)', start: 1, end: 30 },
+  { label: 'Q 01 a Q 40 (40)', start: 1, end: 40 },
+  { label: 'Q 01 a Q 50 (50)', start: 1, end: 50 },
+  { label: 'Q 01 a Q 60 (60)', start: 1, end: 60 },
+  { label: 'Q 01 a Q 70 (70)', start: 1, end: 70 },
+  { label: 'Q 11 a Q 20 (10)', start: 11, end: 20 },
+  { label: 'Q 21 a Q 40 (20)', start: 21, end: 40 },
+  { label: 'Q 21 a Q 45 (25)', start: 21, end: 45 },
+  { label: 'Q 21 a Q 60 (40)', start: 21, end: 60 },
+  { label: 'Q 21 a Q 70 (50)', start: 21, end: 70 },
+  { label: 'Q 31 a Q 60 (30)', start: 31, end: 60 },
+  { label: 'Q 31 a Q 70 (40)', start: 31, end: 70 },
+  { label: 'Q 41 a Q 60 (20)', start: 41, end: 60 },
+  { label: 'Q 46 a Q 70 (25)', start: 46, end: 70 },
+  { label: 'Q 51 a Q 70 (20)', start: 51, end: 70 },
+];
+
 type QuestionMarks = Record<number, Record<OptionLetter, MarkState>>;
 type QuestionCircled = Record<number, OptionLetter | null>;
 
 function createEmptyQuestionMarks(): QuestionMarks {
   const initial: QuestionMarks = {};
-  for (let q = 1; q <= MAX_QUESTIONS; q++) {
+  for (let q = 1; q <= MAX_QUESTION_NUMBER; q++) {
     initial[q] = { A: 0, B: 0, C: 0, D: 0, E: 0 };
   }
   return initial;
@@ -49,31 +71,23 @@ function createEmptyQuestionMarks(): QuestionMarks {
 
 function createEmptyQuestionCircled(): QuestionCircled {
   const initial: QuestionCircled = {};
-  for (let q = 1; q <= MAX_QUESTIONS; q++) {
+  for (let q = 1; q <= MAX_QUESTION_NUMBER; q++) {
     initial[q] = null;
   }
   return initial;
 }
 
 /**
- * Distribui `totalQuestions` (de 5 a 70) equilibradamente em 5 colunas
+ * Distribui a lista de números de questões em 5 colunas seguindo a sequência na horizontal
+ * (da esquerda para a direita em cada linha: Q1, Q2, Q3, Q4, Q5 na 1ª linha; Q6..Q10 na 2ª linha, etc.)
  */
-function buildQuestionColumns(totalQuestions: number): number[][] {
+function buildQuestionColumns(questionNumbers: number[]): number[][] {
   const numCols = 5;
-  const basePerCol = Math.floor(totalQuestions / numCols);
-  const remainder = totalQuestions % numCols;
+  const columns: number[][] = Array.from({ length: numCols }, () => []);
 
-  const columns: number[][] = [];
-  let currentQ = 1;
-
-  for (let col = 0; col < numCols; col++) {
-    const countInThisCol = basePerCol + (col < remainder ? 1 : 0);
-    const colItems: number[] = [];
-    for (let i = 0; i < countInThisCol; i++) {
-      colItems.push(currentQ++);
-    }
-    columns.push(colItems);
-  }
+  questionNumbers.forEach((qNum, idx) => {
+    columns[idx % numCols].push(qNum);
+  });
 
   return columns;
 }
@@ -109,7 +123,7 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
   onLetterClick,
 }) => {
   return (
-    <div className="relative flex items-center select-none group py-0.5">
+    <div className="relative flex items-center select-none group py-px">
       {/* Botão AO LADO ESQUERDO da letra: EXCLUSIVO para inserir Traço Vertical (|) e Cruz (+) */}
       <button
         type="button"
@@ -128,7 +142,7 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
             ? 'Clique ao lado da letra: completar cruz ( + )'
             : 'Clique ao lado da letra: limpar traço/cruz'
         }
-        className={`relative z-10 flex items-center justify-center w-9 h-7 -ml-1 mr-0.5 rounded transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#43337a] ${
+        className={`relative z-10 flex items-center justify-center w-7 h-[22px] -ml-1 mr-0.5 rounded transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#43337a] ${
           markState === 0
             ? 'hover:bg-[#43337a]/10 active:bg-[#43337a]/15'
             : markState === 1
@@ -140,9 +154,9 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
         {markState === 0 && (
           <span
             aria-hidden="true"
-            className="w-4 h-4 rounded-xs border border-dashed border-[#43337a]/30 group-hover:border-[#43337a]/70 flex items-center justify-center transition-opacity"
+            className="w-3.5 h-3.5 rounded-xs border border-dashed border-[#43337a]/30 group-hover:border-[#43337a]/70 flex items-center justify-center transition-opacity"
           >
-            <span className="w-0.5 h-2.5 bg-[#43337a]/25 group-hover:bg-[#43337a]/60 rounded-full transition-colors" />
+            <span className="w-0.5 h-2 bg-[#43337a]/25 group-hover:bg-[#43337a]/60 rounded-full transition-colors" />
           </span>
         )}
 
@@ -150,7 +164,7 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
         {markState > 0 && (
           <svg
             viewBox="0 0 24 24"
-            className="w-5 h-5 overflow-visible"
+            className="w-4 h-4 overflow-visible"
             aria-hidden="true"
           >
             {/* Traço Vertical (sempre presente nos estados 1 e 2) */}
@@ -193,7 +207,7 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
             ? 'Clique na letra: remover círculo vermelho'
             : 'Clique na letra: criar círculo vermelho (mantendo os traços)'
         }
-        className={`relative z-10 px-1 py-0.5 font-bold text-[19px] leading-none tracking-tight cursor-pointer rounded transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 ${
+        className={`relative z-10 px-1 py-0.5 font-bold text-[15px] leading-none tracking-tight cursor-pointer rounded transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 ${
           isCircled
             ? 'text-red-700 font-extrabold'
             : markState === 2
@@ -208,7 +222,7 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
       {isCircled && (
         <svg
           viewBox="0 0 68 34"
-          className="pointer-events-none absolute left-[13px] top-1/2 -translate-y-1/2 w-[54px] h-[31px] z-20 overflow-visible"
+          className="pointer-events-none absolute left-[10px] top-1/2 -translate-y-1/2 w-[43px] h-[25px] z-20 overflow-visible"
           aria-hidden="true"
         >
           <ellipse
@@ -227,7 +241,7 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
       {/* Indicador discreto na alternativa correta quando a correção com o gabarito anexado está ativa */}
       {showCorrection && isOfficialAnswer && (
         <span
-          className="ml-2 text-[11px] font-mono-num font-extrabold text-emerald-700"
+          className="ml-1.5 text-[10px] font-mono-num font-extrabold text-emerald-700"
           title="Alternativa correta segundo o gabarito anexado"
         >
           ✓ Gabarito
@@ -238,12 +252,21 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
 };
 
 export default function App() {
+  const [startQuestion, setStartQuestion] = useState<number>(1);
   const [totalQuestions, setTotalQuestions] = useState<number>(10);
   const [questionMarks, setQuestionMarks] = useState<QuestionMarks>(createEmptyQuestionMarks);
   const [circledByQuestion, setCircledByQuestion] = useState<QuestionCircled>(createEmptyQuestionCircled);
   // Armazena o gabarito extraído do arquivo anexado (PDF / Imagem / Texto) para o botão "Corrigir com o Gabarito Anexado"
   const [attachedGabaritoKey, setAttachedGabaritoKey] = useState<QuestionCircled>(createEmptyQuestionCircled);
   const [isCorrectionActive, setIsCorrectionActive] = useState<boolean>(false);
+  // Marcações locais independentes nas letras A) a E) do contador superior direito
+  const [counterLetterMarks, setCounterLetterMarks] = useState<Record<OptionLetter, boolean>>({
+    A: false,
+    B: false,
+    C: false,
+    D: false,
+    E: false,
+  });
 
   // Estados da área de colar/importar Gabarito (PDF ou Imagem)
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
@@ -256,17 +279,143 @@ export default function App() {
   const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const extractionRunIdRef = useRef<number>(0);
 
-  // Colunas dinâmicas conforme a quantidade de questões escolhida (de 5 até 20)
-  const questionColumns = useMemo(() => buildQuestionColumns(totalQuestions), [totalQuestions]);
+  // Lista dinâmica dos números reais das questões exibidas (adaptada ao gabarito anexado, ex: Q 21 a Q 70)
+  const activeQuestionNumbers = useMemo(
+    () => Array.from({ length: totalQuestions }, (_, i) => startQuestion + i),
+    [startQuestion, totalQuestions]
+  );
 
-  // Verifica se há pelo menos 1 questão no gabarito anexado dentro do limite de questões ativo
+  const firstActiveQuestion = activeQuestionNumbers[0] ?? 1;
+  const lastActiveQuestion =
+    activeQuestionNumbers[activeQuestionNumbers.length - 1] ?? totalQuestions;
+  const formattedFirstQ = String(firstActiveQuestion).padStart(2, '0');
+  const formattedLastQ = String(lastActiveQuestion).padStart(2, '0');
+
+  // Campos editáveis para o usuário informar diretamente o intervalo (De Q ... até Q ...)
+  const [startQuestionInput, setStartQuestionInput] = useState<string>(String(firstActiveQuestion));
+  const [endQuestionInput, setEndQuestionInput] = useState<string>(String(lastActiveQuestion));
+  const editingFieldRef = useRef<'start' | 'end' | null>(null);
+
+  useEffect(() => {
+    if (editingFieldRef.current !== 'start') {
+      setStartQuestionInput(String(firstActiveQuestion));
+    }
+    if (editingFieldRef.current !== 'end') {
+      setEndQuestionInput(String(lastActiveQuestion));
+    }
+  }, [firstActiveQuestion, lastActiveQuestion]);
+
+  const applyRangeBounds = useCallback(
+    (rawStart: number, rawEnd: number) => {
+      const clampedStart = Math.min(MAX_QUESTION_NUMBER, Math.max(1, Math.round(rawStart)));
+      const minValidEnd = clampedStart;
+      const maxValidEnd = Math.min(
+        MAX_QUESTION_NUMBER,
+        clampedStart + MAX_QUESTIONS - 1
+      );
+      const clampedEnd = Math.min(maxValidEnd, Math.max(minValidEnd, Math.round(rawEnd)));
+      const newCount = Math.min(
+        MAX_QUESTIONS,
+        Math.max(MIN_QUESTIONS, clampedEnd - clampedStart + 1)
+      );
+
+      setStartQuestion(clampedStart);
+      setTotalQuestions(newCount);
+      setStartQuestionInput(String(clampedStart));
+      setEndQuestionInput(String(clampedStart + newCount - 1));
+    },
+    []
+  );
+
+  const handleStartInputChange = (val: string) => {
+    setStartQuestionInput(val);
+    const parsedStart = parseInt(val, 10);
+    const parsedEnd = parseInt(endQuestionInput, 10);
+    if (
+      !Number.isNaN(parsedStart) &&
+      parsedStart >= 1 &&
+      parsedStart <= MAX_QUESTION_NUMBER &&
+      !Number.isNaN(parsedEnd) &&
+      parsedEnd >= parsedStart &&
+      parsedEnd - parsedStart + 1 <= MAX_QUESTIONS
+    ) {
+      setStartQuestion(parsedStart);
+      setTotalQuestions(parsedEnd - parsedStart + 1);
+    }
+  };
+
+  const handleEndInputChange = (val: string) => {
+    setEndQuestionInput(val);
+    const parsedStart = parseInt(startQuestionInput, 10);
+    const parsedEnd = parseInt(val, 10);
+    if (
+      !Number.isNaN(parsedStart) &&
+      !Number.isNaN(parsedEnd) &&
+      parsedEnd >= parsedStart &&
+      parsedEnd <= MAX_QUESTION_NUMBER &&
+      parsedEnd - parsedStart + 1 <= MAX_QUESTIONS
+    ) {
+      setStartQuestion(parsedStart);
+      setTotalQuestions(parsedEnd - parsedStart + 1);
+    }
+  };
+
+  const commitStartInput = () => {
+    editingFieldRef.current = null;
+    const parsedStart = parseInt(startQuestionInput, 10);
+    if (Number.isNaN(parsedStart)) {
+      setStartQuestionInput(String(firstActiveQuestion));
+      return;
+    }
+    const clampedStart = Math.min(MAX_QUESTION_NUMBER, Math.max(1, parsedStart));
+    const parsedEnd = parseInt(endQuestionInput, 10);
+    const targetEnd =
+      Number.isNaN(parsedEnd) || parsedEnd < clampedStart
+        ? Math.min(MAX_QUESTION_NUMBER, clampedStart + totalQuestions - 1)
+        : parsedEnd;
+    applyRangeBounds(clampedStart, targetEnd);
+  };
+
+  const commitEndInput = () => {
+    editingFieldRef.current = null;
+    const parsedEnd = parseInt(endQuestionInput, 10);
+    if (Number.isNaN(parsedEnd)) {
+      setEndQuestionInput(String(lastActiveQuestion));
+      return;
+    }
+    const parsedStart = parseInt(startQuestionInput, 10);
+    const baseStart = Number.isNaN(parsedStart) ? firstActiveQuestion : parsedStart;
+    if (parsedEnd < baseStart) {
+      const clampedEnd = Math.min(MAX_QUESTION_NUMBER, Math.max(1, parsedEnd));
+      const newStart = Math.max(1, clampedEnd - totalQuestions + 1);
+      applyRangeBounds(newStart, clampedEnd);
+    } else {
+      applyRangeBounds(baseStart, parsedEnd);
+    }
+  };
+
+  const currentPresetValue = useMemo(() => {
+    const match = QUESTION_RANGE_PRESETS.find(
+      (p) => p.start === firstActiveQuestion && p.end === lastActiveQuestion
+    );
+    return match ? `${match.start}-${match.end}` : 'custom';
+  }, [firstActiveQuestion, lastActiveQuestion]);
+
+  // Colunas dinâmicas conforme as questões ativas (distribuídas em 5 colunas)
+  const questionColumns = useMemo(
+    () => buildQuestionColumns(activeQuestionNumbers),
+    [activeQuestionNumbers]
+  );
+
+  // Verifica se há pelo menos 1 questão no gabarito anexado dentro da faixa ativa de questões
   const hasAttachedGabarito = useMemo(() => {
-    for (let q = 1; q <= totalQuestions; q++) {
-      if (attachedGabaritoKey[q] !== null) return true;
+    for (const q of activeQuestionNumbers) {
+      if ((attachedGabaritoKey[q] ?? null) !== null) return true;
     }
     return false;
-  }, [attachedGabaritoKey, totalQuestions]);
+  }, [attachedGabaritoKey, activeQuestionNumbers]);
 
   /**
    * 1) Clicar AO LADO DA LETRA:
@@ -275,11 +424,12 @@ export default function App() {
    */
   const handleLeftSideClick = (questionNum: number, letter: OptionLetter) => {
     setQuestionMarks((prev) => {
-      const currentState = prev[questionNum][letter];
+      const currentMarks = prev[questionNum] ?? EMPTY_OPTION_MARKS;
+      const currentState = currentMarks[letter];
       const nextState: MarkState = ((currentState + 1) % 3) as MarkState;
 
       const updatedQuestion = {
-        ...prev[questionNum],
+        ...currentMarks,
         [letter]: nextState,
       };
 
@@ -329,41 +479,54 @@ export default function App() {
   };
 
   /**
-   * 3) Salva o gabarito extraído do arquivo/texto anexado (até 70 questões) e cria os círculos vermelhos conforme o gabarito
+   * 3) Salva o gabarito extraído do arquivo/texto anexado, adapta automaticamente a numeração
+   *    (ex: Q 21 a Q 70) e a quantidade de questões, e cria os círculos vermelhos conforme o gabarito.
    */
   const applyExtractedGabaritoToQuestions = useCallback(
-    (items: ExtractedItem[], activeLimit: number) => {
+    (items: ExtractedItem[], activeLimit: number, currentStart: number) => {
+      let minQuestionFound = Infinity;
       let maxQuestionFound = 0;
+      const validByQuestion: Record<number, OptionLetter> = {};
+
       for (const item of items) {
         const qNum = Number(item.question);
         const cleanAnswer = (item.answer || '').trim().toUpperCase() as OptionLetter;
-        if (qNum >= 1 && qNum <= MAX_QUESTIONS && LETTERS.includes(cleanAnswer)) {
-          if (qNum > maxQuestionFound) {
-            maxQuestionFound = qNum;
-          }
+        if (qNum >= 1 && qNum <= MAX_QUESTION_NUMBER && LETTERS.includes(cleanAnswer)) {
+          validByQuestion[qNum] = cleanAnswer;
+          if (qNum < minQuestionFound) minQuestionFound = qNum;
+          if (qNum > maxQuestionFound) maxQuestionFound = qNum;
         }
       }
 
-      const effectiveLimit =
-        maxQuestionFound > activeLimit
-          ? Math.min(MAX_QUESTIONS, Math.max(MIN_QUESTIONS, maxQuestionFound))
-          : activeLimit;
+      if (maxQuestionFound === 0 || !Number.isFinite(minQuestionFound)) {
+        return {
+          appliedCount: 0,
+          firstQuestion: currentStart,
+          lastQuestion: currentStart + activeLimit - 1,
+        };
+      }
 
-      if (effectiveLimit !== activeLimit) {
-        setTotalQuestions(effectiveLimit);
+      const span = maxQuestionFound - minQuestionFound + 1;
+      const clampedSpan = Math.min(MAX_QUESTIONS, Math.max(MIN_QUESTIONS, span));
+      const nextStart = minQuestionFound;
+
+      // Adapta a quantidade de questões quando o gabarito inicia em número diferente de 1,
+      // muda a faixa inicial, ou ultrapassa a quantidade atual exibida
+      const shouldAdaptCount =
+        nextStart !== 1 || currentStart !== 1 || span > activeLimit;
+      const effectiveCount = shouldAdaptCount ? clampedSpan : activeLimit;
+      const lastQuestion = nextStart + effectiveCount - 1;
+
+      setStartQuestion(nextStart);
+      if (effectiveCount !== activeLimit) {
+        setTotalQuestions(effectiveCount);
       }
 
       let appliedCount = 0;
-      const validByQuestion: Record<number, OptionLetter> = {};
-      for (const item of items) {
-        const qNum = Number(item.question);
-        if (qNum < 1 || qNum > MAX_QUESTIONS) continue;
-        const cleanAnswer = (item.answer || '').trim().toUpperCase() as OptionLetter;
-        if (LETTERS.includes(cleanAnswer)) {
-          validByQuestion[qNum] = cleanAnswer;
-          if (qNum <= effectiveLimit) {
-            appliedCount++;
-          }
+      for (const qStr of Object.keys(validByQuestion)) {
+        const qNum = Number(qStr);
+        if (qNum >= nextStart && qNum <= lastQuestion) {
+          appliedCount++;
         }
       }
 
@@ -375,15 +538,15 @@ export default function App() {
         return nextKey;
       });
 
-      setCircledByQuestion((prev) => {
-        const next: QuestionCircled = { ...prev };
+      setCircledByQuestion(() => {
+        const next: QuestionCircled = createEmptyQuestionCircled();
         for (const [qStr, ans] of Object.entries(validByQuestion)) {
           next[Number(qStr)] = ans;
         }
         return next;
       });
 
-      return { appliedCount, effectiveLimit };
+      return { appliedCount, firstQuestion: nextStart, lastQuestion };
     },
     []
   );
@@ -407,6 +570,7 @@ export default function App() {
   // Processa um arquivo (PDF ou Imagem) colado via Ctrl+V, arrastado ou selecionado
   const processGabaritoFile = useCallback(
     async (file: File) => {
+      const currentRunId = ++extractionRunIdRef.current;
       setExtractionError(null);
       setExtractionSuccess(null);
       setIsCorrectionActive(false);
@@ -435,16 +599,18 @@ export default function App() {
       try {
         let items: ExtractedItem[] = [];
 
-        // 1) Extração local direta no navegador (lê até 70 questões do PDF/Imagem)
+        // 1) Extração local direta no navegador (preserva a numeração real do gabarito até Q200)
         try {
           if (isPdf) {
-            items = await extractGabaritoFromPdfLocal(file, MAX_QUESTIONS);
+            items = await extractGabaritoFromPdfLocal(file, MAX_QUESTION_NUMBER);
           } else {
-            items = await extractGabaritoFromImageLocal(file, MAX_QUESTIONS);
+            items = await extractGabaritoFromImageLocal(file, MAX_QUESTION_NUMBER);
           }
         } catch (localErr) {
           console.warn('Aviso na leitura local:', localErr);
         }
+
+        if (currentRunId !== extractionRunIdRef.current) return;
 
         // 2) Se a leitura local não encontrou itens suficientes, tenta a rota de servidor como complemento
         if (items.length === 0) {
@@ -459,6 +625,8 @@ export default function App() {
               reader.onerror = () => reject(new Error('Falha ao ler o arquivo.'));
               reader.readAsDataURL(file);
             });
+
+            if (currentRunId !== extractionRunIdRef.current) return;
 
             const response = await fetch('/api/extract-gabarito', {
               method: 'POST',
@@ -480,34 +648,40 @@ export default function App() {
           }
         }
 
+        if (currentRunId !== extractionRunIdRef.current) return;
+
         if (items.length === 0) {
           setExtractionError(
-            `Arquivo anexado acima. Não foi possível detectar automaticamente os pares 1–${totalQuestions} na imagem/PDF — você pode clicar diretamente nas letras das questões ou colar o texto do gabarito abaixo.`
+            `Arquivo anexado acima. Não foi possível detectar automaticamente o gabarito na imagem/PDF — você pode clicar diretamente nas letras das questões ou colar o texto do gabarito abaixo.`
           );
           return;
         }
 
-        const { appliedCount, effectiveLimit } = applyExtractedGabaritoToQuestions(
-          items,
-          totalQuestions
-        );
+        const { appliedCount, firstQuestion, lastQuestion } =
+          applyExtractedGabaritoToQuestions(items, totalQuestions, startQuestion);
         const formattedSummary = items
-          .filter((it) => it.question >= 1 && it.question <= effectiveLimit && it.answer)
+          .filter(
+            (it) =>
+              it.question >= firstQuestion && it.question <= lastQuestion && it.answer
+          )
           .sort((a, b) => a.question - b.question)
           .map((it) => `Q${String(it.question).padStart(2, '0')}: ${it.answer.toUpperCase()}`)
           .join(' · ');
 
         setExtractionSuccess(
-          `Gabarito carregado (${appliedCount} questões aplicadas de Q01 a Q${String(effectiveLimit).padStart(2, '0')}): ${formattedSummary}`
+          `Gabarito carregado (${appliedCount} questões aplicadas de Q${String(firstQuestion).padStart(2, '0')} a Q${String(lastQuestion).padStart(2, '0')}): ${formattedSummary}`
         );
       } catch (err: unknown) {
+        if (currentRunId !== extractionRunIdRef.current) return;
         const msg = err instanceof Error ? err.message : 'Erro ao processar o arquivo do gabarito.';
         setExtractionError(msg);
       } finally {
-        setIsExtracting(false);
+        if (currentRunId === extractionRunIdRef.current) {
+          setIsExtracting(false);
+        }
       }
     },
-    [applyExtractedGabaritoToQuestions, totalQuestions]
+    [applyExtractedGabaritoToQuestions, totalQuestions, startQuestion]
   );
 
   // Processa texto colado do gabarito instantaneamente no navegador (criando somente os círculos)
@@ -518,27 +692,25 @@ export default function App() {
       setExtractionSuccess(null);
       setIsCorrectionActive(false);
 
-      const parsedItems = parseGabaritoText(rawText, MAX_QUESTIONS);
+      const parsedItems = parseGabaritoText(rawText, MAX_QUESTION_NUMBER);
       if (parsedItems.length > 0) {
-        const { appliedCount, effectiveLimit } = applyExtractedGabaritoToQuestions(
-          parsedItems,
-          totalQuestions
-        );
+        const { appliedCount, firstQuestion, lastQuestion } =
+          applyExtractedGabaritoToQuestions(parsedItems, totalQuestions, startQuestion);
         const formattedSummary = parsedItems
-          .filter((it) => it.question >= 1 && it.question <= effectiveLimit)
+          .filter((it) => it.question >= firstQuestion && it.question <= lastQuestion)
           .sort((a, b) => a.question - b.question)
           .map((it) => `Q${String(it.question).padStart(2, '0')}: ${it.answer.toUpperCase()}`)
           .join(' · ');
         setExtractionSuccess(
-          `Gabarito aplicado (${appliedCount} questões identificadas): ${formattedSummary}`
+          `Gabarito aplicado (${appliedCount} questões de Q${String(firstQuestion).padStart(2, '0')} a Q${String(lastQuestion).padStart(2, '0')}): ${formattedSummary}`
         );
       } else {
         setExtractionError(
-          'Formato não reconhecido. Digite ou cole no formato "1-E 2-B 3-B..." ou apenas as letras "E B B A C...".'
+          'Formato não reconhecido. Digite ou cole no formato "21-B 22-A 23-D..." ou "1-E 2-B 3-B..." ou apenas as letras "E B B A C...".'
         );
       }
     },
-    [applyExtractedGabaritoToQuestions, totalQuestions]
+    [applyExtractedGabaritoToQuestions, totalQuestions, startQuestion]
   );
 
   // Listener global de Ctrl+V (paste) para permitir colar print/imagem ou PDF diretamente na página
@@ -574,38 +746,55 @@ export default function App() {
     return () => window.removeEventListener('paste', handleGlobalPaste);
   }, [processGabaritoFile, processPastedText]);
 
+  const handleToggleCounterLetter = (letter: OptionLetter) => {
+    setCounterLetterMarks((prev) => ({
+      ...prev,
+      [letter]: !prev[letter],
+    }));
+  };
+
   // Reinicia as marcações das questões (mantendo o arquivo de gabarito anexado caso queira corrigir novamente)
   const handleResetAll = () => {
     setQuestionMarks(createEmptyQuestionMarks());
     setCircledByQuestion(createEmptyQuestionCircled());
+    setCounterLetterMarks({ A: false, B: false, C: false, D: false, E: false });
     setIsCorrectionActive(false);
     setExtractionError(null);
     setExtractionSuccess(null);
   };
 
   const handleClearAttachment = () => {
+    extractionRunIdRef.current++;
+    setIsExtracting(false);
     if (attachedPreviewUrl) {
       URL.revokeObjectURL(attachedPreviewUrl);
+    }
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
     }
     setAttachedPreviewUrl(null);
     setAttachedFileName(null);
     setAttachedMimeType(null);
     setAttachedGabaritoKey(createEmptyQuestionCircled());
+    setCircledByQuestion(createEmptyQuestionCircled());
     setIsCorrectionActive(false);
     setExtractionError(null);
     setExtractionSuccess(null);
     setPastedTextInput('');
   };
 
-  // Estatísticas, contagem de letras circuladas e COMPARAÇÃO entre a resposta informada pelo usuário e o gabarito anexado (para as questões de 1 até totalQuestions)
+  // Estatísticas, contagem de letras circuladas e COMPARAÇÃO entre a resposta informada pelo usuário e o gabarito anexado (para as questões ativas)
   const stats = useMemo(() => {
     let verticalStrokes = 0;
     let crosses = 0;
     let totalCircled = 0;
+    let totalCircledOnly = 0;
     const circledCounts: Record<OptionLetter, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
+    const circledOnlyCounts: Record<OptionLetter, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
 
     let hits = 0;
     let totalWithGabarito = 0;
+    const gabaritoLetterCounts: Record<OptionLetter, number> = { A: 0, B: 0, C: 0, D: 0, E: 0 };
     const questionCorrectionStatus: Record<
       number,
       {
@@ -615,29 +804,36 @@ export default function App() {
       }
     > = {};
 
-    for (let q = 1; q <= totalQuestions; q++) {
+    for (const q of activeQuestionNumbers) {
+      const qMarks = questionMarks[q] ?? EMPTY_OPTION_MARKS;
       for (const l of LETTERS) {
-        const st = questionMarks[q][l];
+        const st = qMarks[l];
         if (st === 1) verticalStrokes++;
         if (st === 2) crosses++;
       }
 
-      const circledLetter = circledByQuestion[q];
+      const circledLetter = circledByQuestion[q] ?? null;
       if (circledLetter) {
         circledCounts[circledLetter]++;
         totalCircled++;
+        // Letra marcada SOMENTE com o círculo (sem traço vertical | e sem cruz +)
+        if (qMarks[circledLetter] === 0) {
+          circledOnlyCounts[circledLetter]++;
+          totalCircledOnly++;
+        }
       }
 
       // Resposta informada pelo usuário na questão:
       // 1º: a letra que está circulada atualmente na questão;
       // 2º: se não houver letra circulada, verifica se o usuário deixou apenas 1 letra com traço vertical (|)
-      const strokesInQuestion = LETTERS.filter((l) => questionMarks[q][l] === 1);
+      const strokesInQuestion = LETTERS.filter((l) => qMarks[l] === 1);
       const informedLetter: OptionLetter | null =
         circledLetter ?? (strokesInQuestion.length === 1 ? strokesInQuestion[0] : null);
 
-      const official = attachedGabaritoKey[q];
+      const official = attachedGabaritoKey[q] ?? null;
       if (official) {
         totalWithGabarito++;
+        gabaritoLetterCounts[official]++;
         const isHit = informedLetter !== null && informedLetter === official;
         if (isHit) hits++;
 
@@ -647,6 +843,9 @@ export default function App() {
           isHit,
         };
       } else {
+        if (circledLetter) {
+          gabaritoLetterCounts[circledLetter]++;
+        }
         questionCorrectionStatus[q] = {
           official: null,
           informed: informedLetter,
@@ -655,16 +854,48 @@ export default function App() {
       }
     }
 
+    // Se o intervalo atual não tiver gabarito preenchido, verifica todas as letras presentes no gabarito anexado completo
+    let totalGabaritoCount = LETTERS.reduce((acc, l) => acc + gabaritoLetterCounts[l], 0);
+    if (totalGabaritoCount === 0) {
+      for (let q = 1; q <= MAX_QUESTION_NUMBER; q++) {
+        const official = attachedGabaritoKey[q] ?? null;
+        if (official) {
+          gabaritoLetterCounts[official]++;
+          totalGabaritoCount++;
+        }
+      }
+    }
+
+    // Quantidade de letras distintas (ex: 4 para A-D ou 5 para A-E) pertencentes ao gabarito
+    const presentGabaritoLetters = LETTERS.filter((l) => gabaritoLetterCounts[l] > 0);
+    const distinctGabaritoLetters =
+      presentGabaritoLetters.length >= 2 ? presentGabaritoLetters.length : LETTERS.length;
+
+    const totalQuestionsInInterval = activeQuestionNumbers.length || 1;
+    const referenceQuestionsPerLetter = Math.floor(
+      totalQuestionsInInterval / distinctGabaritoLetters
+    );
+    const referenceLettersOverQuestions = distinctGabaritoLetters / totalQuestionsInInterval;
+
     return {
       verticalStrokes,
       crosses,
       totalCircled,
+      totalCircledOnly,
       circledCounts,
+      circledOnlyCounts,
+      gabaritoLetterCounts,
+      totalGabaritoCount,
+      distinctGabaritoLetters,
+      presentGabaritoLetters:
+        presentGabaritoLetters.length >= 2 ? presentGabaritoLetters : LETTERS,
+      referenceQuestionsPerLetter,
+      referenceLettersOverQuestions,
       hits,
       totalWithGabarito,
       questionCorrectionStatus,
     };
-  }, [questionMarks, circledByQuestion, attachedGabaritoKey, totalQuestions]);
+  }, [questionMarks, circledByQuestion, attachedGabaritoKey, activeQuestionNumbers]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f3f1fa] text-[#1e1738]">
@@ -686,27 +917,113 @@ export default function App() {
           />
         </a>
 
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
-          {/* Seletor de quantidade de questões (de 5 até 20) */}
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {/* Seletor e campos para informar o Intervalo de Questões (De Q ... até Q ...) */}
+          <div className="flex flex-wrap items-center gap-2 bg-[#f3f1fa] border border-[#cfc8e8] rounded-lg px-3 py-1.5">
+            <label
+              htmlFor="question-range-preset"
+              className="text-xs font-bold text-[#231942] whitespace-nowrap"
+            >
+              Intervalo:
+            </label>
+            <select
+              id="question-range-preset"
+              aria-label="Selecionar intervalo de questões"
+              value={currentPresetValue}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === 'custom') return;
+                const [sStr, eStr] = val.split('-');
+                const s = Number(sStr);
+                const end = Number(eStr);
+                if (s >= 1 && end >= s) {
+                  applyRangeBounds(s, end);
+                }
+              }}
+              className="text-xs font-extrabold font-mono-num text-[#43337a] bg-white border border-[#b8aedc] rounded px-2 py-1 cursor-pointer focus:outline-2 focus:outline-[#43337a]"
+            >
+              <option value="custom">
+                Personalizado (Q {formattedFirstQ}–Q {formattedLastQ})
+              </option>
+              {QUESTION_RANGE_PRESETS.map((preset) => (
+                <option key={`${preset.start}-${preset.end}`} value={`${preset.start}-${preset.end}`}>
+                  {preset.label}
+                </option>
+              ))}
+            </select>
+
+            <div className="flex items-center gap-1.5 pl-1 border-l border-[#cfc8e8]">
+              <label
+                htmlFor="start-question-input"
+                className="text-xs font-bold text-[#231942] whitespace-nowrap"
+              >
+                De Q
+              </label>
+              <input
+                id="start-question-input"
+                type="number"
+                min={1}
+                max={MAX_QUESTION_NUMBER}
+                value={startQuestionInput}
+                onFocus={() => {
+                  editingFieldRef.current = 'start';
+                }}
+                onChange={(e) => handleStartInputChange(e.target.value)}
+                onBlur={commitStartInput}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  }
+                }}
+                className="w-14 text-center text-xs font-extrabold font-mono-num text-[#7c2d5e] bg-white border border-[#b8aedc] rounded px-1.5 py-1 focus:outline-2 focus:outline-[#43337a]"
+              />
+              <label
+                htmlFor="end-question-input"
+                className="text-xs font-bold text-[#231942] whitespace-nowrap"
+              >
+                até Q
+              </label>
+              <input
+                id="end-question-input"
+                type="number"
+                min={1}
+                max={MAX_QUESTION_NUMBER}
+                value={endQuestionInput}
+                onFocus={() => {
+                  editingFieldRef.current = 'end';
+                }}
+                onChange={(e) => handleEndInputChange(e.target.value)}
+                onBlur={commitEndInput}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  }
+                }}
+                className="w-14 text-center text-xs font-extrabold font-mono-num text-[#7c2d5e] bg-white border border-[#b8aedc] rounded px-1.5 py-1 focus:outline-2 focus:outline-[#43337a]"
+              />
+            </div>
+          </div>
+
+          {/* Seletor rápido de quantidade total de questões a partir da questão inicial */}
           <div className="flex items-center gap-2 bg-[#f3f1fa] border border-[#cfc8e8] rounded-lg px-3 py-1.5">
             <label
               htmlFor="question-count-select"
               className="text-xs font-bold text-[#231942] whitespace-nowrap"
             >
-              Quantidade de Questões:
+              Qtd:
             </label>
             <select
               id="question-count-select"
               value={totalQuestions}
               onChange={(e) => {
                 const newCount = Number(e.target.value);
-                setTotalQuestions(newCount);
+                applyRangeBounds(startQuestion, startQuestion + newCount - 1);
               }}
               className="text-xs font-extrabold font-mono-num text-[#7c2d5e] bg-white border border-[#b8aedc] rounded px-2 py-1 cursor-pointer focus:outline-2 focus:outline-[#43337a]"
             >
               {QUESTION_COUNT_OPTIONS.map((num) => (
                 <option key={num} value={num}>
-                  {String(num).padStart(2, '0')} questões
+                  {String(num).padStart(2, '0')} {num === 1 ? 'questão' : 'questões'}
                 </option>
               ))}
             </select>
@@ -743,19 +1060,20 @@ export default function App() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-0 items-stretch pt-2">
             {/* LADO ESQUERDO: 5 Colunas de Questões (Q 01 até Q totalQuestions) */}
             <div className="lg:col-span-7 lg:pr-6">
-              <div className="grid grid-cols-5 gap-2 sm:gap-5">
+              <div className="grid grid-cols-5 gap-2 sm:gap-4">
                 {questionColumns.map((colQuestions, colIdx) => (
-                  <div key={colIdx} className="flex flex-col gap-7">
+                  <div key={colIdx} className="flex flex-col gap-5">
                     {colQuestions.map((qNum) => {
                       const formattedQ = String(qNum).padStart(2, '0');
-                      const circledLetter = circledByQuestion[qNum];
+                      const qMarks = questionMarks[qNum] ?? EMPTY_OPTION_MARKS;
+                      const circledLetter = circledByQuestion[qNum] ?? null;
                       const correctionInfo = stats.questionCorrectionStatus[qNum];
 
                       return (
                         <div key={qNum} className="flex flex-col">
-                          {/* Título da Questão: Q 01. na cor vinho/roxa conforme imagem */}
-                          <div className="flex items-center gap-1.5 mb-1 pl-7">
-                            <span className="text-[18px] font-extrabold tracking-tight text-[#7c2d5e] font-mono-num whitespace-nowrap">
+                          {/* Título da Questão: Q 01. (ou número adaptado do gabarito) na cor vinho/roxa */}
+                          <div className="flex items-center gap-1.5 mb-0.5 pl-5.5">
+                            <span className="text-[14.5px] font-extrabold tracking-tight text-[#7c2d5e] font-mono-num whitespace-nowrap">
                               Q {formattedQ}.
                             </span>
                             {isCorrectionActive && correctionInfo?.official && (
@@ -790,9 +1108,9 @@ export default function App() {
                               <QuestionOptionItem
                                 key={letter}
                                 letter={letter}
-                                markState={questionMarks[qNum][letter]}
+                                markState={qMarks[letter]}
                                 isCircled={circledLetter === letter}
-                                isOfficialAnswer={attachedGabaritoKey[qNum] === letter}
+                                isOfficialAnswer={(attachedGabaritoKey[qNum] ?? null) === letter}
                                 showCorrection={isCorrectionActive}
                                 contextLabel={`Questão ${formattedQ}`}
                                 onLeftSideClick={() => handleLeftSideClick(qNum, letter)}
@@ -810,21 +1128,55 @@ export default function App() {
 
             {/* LADO DIREITO: Divisória vertical roxa + Contador A) B) C) D) E) + Divisória horizontal + Área de Colar/Importar Gabarito e Botão Corrigir */}
             <div className="lg:col-span-5 lg:border-l-2 lg:border-[#534682] flex flex-col justify-start">
-              {/* Bloco Superior Direito: Lista vertical A) B) C) D) E) SEM critério de cliques, servindo para contar quantas letras foram circuladas */}
-              <div className="px-6 sm:px-10 pt-1 pb-5">
+              {/* Bloco Superior Direito: Lista vertical A) B) C) D) E) com contador automático e marcação local clicável nas letras */}
+              <div className="px-6 sm:px-10 pt-1 pb-5 space-y-4">
                 <div className="flex items-start justify-between gap-4">
-                  {/* Lista A) B) C) D) E) limpa exibindo a contagem de letras circuladas em vermelho */}
+                  {/* Lista A) B) C) D) E) permitindo marcar/desmarcar cada letra localmente */}
                   <div className="flex flex-col gap-1.5 select-none">
                     {LETTERS.map((letter) => {
                       const count = stats.circledCounts[letter];
+                      const isMarked = counterLetterMarks[letter];
                       return (
-                        <div key={letter} className="flex items-center gap-4 h-7">
-                          <span className="font-bold text-xl tracking-tight text-[#231942] w-7">
-                            {letter})
-                          </span>
+                        <div key={letter} className="flex items-center gap-4 min-h-7">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleCounterLetter(letter)}
+                            aria-pressed={isMarked}
+                            aria-label={`${isMarked ? 'Desmarcar' : 'Marcar'} letra ${letter} no contador`}
+                            title={
+                              isMarked
+                                ? `Clique para desmarcar a letra ${letter}`
+                                : `Clique para marcar a letra ${letter}`
+                            }
+                            className={`relative font-bold text-xl tracking-tight w-8 h-7 flex items-center justify-center shrink-0 rounded cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 ${
+                              isMarked
+                                ? 'text-red-700 font-extrabold'
+                                : 'text-[#231942] hover:text-red-600 hover:bg-[#43337a]/8'
+                            }`}
+                          >
+                            <span>{letter})</span>
+                            {isMarked && (
+                              <svg
+                                viewBox="0 0 46 32"
+                                className="pointer-events-none absolute inset-0 w-full h-full overflow-visible"
+                                aria-hidden="true"
+                              >
+                                <ellipse
+                                  cx="22"
+                                  cy="16"
+                                  rx="20"
+                                  ry="13.5"
+                                  fill="rgba(220, 38, 38, 0.08)"
+                                  stroke="#dc2626"
+                                  strokeWidth="2.4"
+                                  strokeLinecap="round"
+                                />
+                              </svg>
+                            )}
+                          </button>
 
                           {/* Exibe a quantidade de vezes que esta letra foi circulada em vermelho */}
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <span
                               className={`font-mono-num text-lg font-extrabold transition-colors ${
                                 count > 0 ? 'text-red-600' : 'text-[#231942]/35'
@@ -851,14 +1203,85 @@ export default function App() {
                     })}
                   </div>
 
-                  {/* Legenda informativa do contador */}
-                  <div className="flex flex-col items-end gap-2 text-right">
-                    <span className="text-xs font-bold text-[#534682]">
-                      Contador de Letras Circuladas (A–E)
+                  {LETTERS.some((l) => counterLetterMarks[l]) && (
+                    <div className="flex flex-col items-end gap-2 text-right shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCounterLetterMarks({ A: false, B: false, C: false, D: false, E: false })
+                        }
+                        className="text-[11px] font-bold text-[#7c2d5e] hover:underline cursor-pointer"
+                      >
+                        Limpar marcações A–E
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Indicador de letras marcadas SOMENTE com o círculo (sem traço | e sem cruz +) */}
+                <div className="flex flex-wrap items-center justify-between gap-3.5 bg-white/90 border border-[#cfc8e8] rounded-xl px-5 py-3.5">
+                  <div className="flex items-center gap-3">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block w-5 h-5 rounded-full border-2 border-red-600 bg-red-600/10 shrink-0"
+                    />
+                    <div>
+                      <div className="text-[15px] leading-snug font-extrabold text-[#231942]">
+                        Contagem
+                      </div>
+                      <div className="text-[13.5px] leading-snug font-mono-num font-medium text-[#645982] mt-0.5">
+                        {LETTERS.map((l) => `${l}: ${stats.circledOnlyCounts[l]}`).join(' · ')}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <span className="font-mono-num text-2xl font-extrabold text-red-600">
+                      {stats.totalCircledOnly}
                     </span>
-                    <p className="text-xs text-[#645982] max-w-[240px]">
-                      Conta automaticamente quantas letras estão circuladas em vermelho nas questões Q 01 a Q {String(totalQuestions).padStart(2, '0')}.
-                    </p>
+                    <span className="text-[14.5px] font-semibold text-[#645982] ml-1.5">
+                      {stats.totalCircledOnly === 1 ? 'letra' : 'letras'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Novo CARD: Referência (número de questões do intervalo dividido pelo número de letras pertencentes ao gabarito) */}
+                <div className="flex flex-wrap items-center justify-between gap-3.5 bg-white/90 border border-[#cfc8e8] rounded-xl px-5 py-3.5">
+                  <div className="flex items-center gap-3">
+                    <span
+                      aria-hidden="true"
+                      className="inline-block w-5 h-5 rounded-full border-2 border-blue-800 bg-blue-800/10 shrink-0"
+                    />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[15px] leading-snug font-extrabold text-[#231942]">
+                          Referência
+                        </span>
+                        <span className="text-xs font-mono-num font-semibold text-[#534682]">
+                          ({totalQuestions} {totalQuestions === 1 ? 'questão' : 'questões'} ÷{' '}
+                          {stats.distinctGabaritoLetters} letras ={' '}
+                          {stats.referenceQuestionsPerLetter})
+                        </span>
+                      </div>
+                      <div className="text-[13.5px] leading-snug font-mono-num font-medium text-[#645982] mt-0.5">
+                        {stats.presentGabaritoLetters
+                          .map((l) => `${l}: ${stats.referenceQuestionsPerLetter}`)
+                          .join(' · ')}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div>
+                      <span className="font-mono-num text-2xl font-extrabold text-blue-900">
+                        {stats.referenceQuestionsPerLetter}
+                      </span>
+                      <span className="text-[14.5px] font-semibold text-[#645982] ml-1.5">
+                        por letra
+                      </span>
+                    </div>
+                    <div className="text-xs font-mono-num font-bold text-blue-900/80">
+                      {totalQuestions} ÷ {stats.distinctGabaritoLetters} ={' '}
+                      {stats.referenceQuestionsPerLetter}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -914,13 +1337,19 @@ export default function App() {
                           Resultado da Comparação com o Gabarito Anexado
                         </span>
                       </div>
-                      <span className="text-xs font-mono-num font-extrabold text-emerald-800">
-                        Total de Acertos: {stats.hits} de {stats.totalWithGabarito} questões
+                      <span className="text-[17px] leading-tight font-mono-num font-extrabold text-blue-900">
+                        Total de Acertos: {stats.hits} de {stats.totalWithGabarito} questões (
+                        {stats.totalWithGabarito > 0
+                          ? `${Number(((stats.hits / stats.totalWithGabarito) * 100).toFixed(1))
+                              .toString()
+                              .replace('.', ',')}%`
+                          : '0%'}
+                        )
                       </span>
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                      {Array.from({ length: totalQuestions }, (_, i) => i + 1).map((qNum) => {
+                      {activeQuestionNumbers.map((qNum) => {
                         const info = stats.questionCorrectionStatus[qNum];
                         const formattedQ = String(qNum).padStart(2, '0');
                         if (!info?.official) return null;
@@ -1004,7 +1433,7 @@ export default function App() {
                           Lendo gabarito e criando os círculos vermelhos...
                         </p>
                         <p className="text-xs text-[#544973]">
-                          Identificando as alternativas corretas de Q 01 a Q {String(totalQuestions).padStart(2, '0')}
+                          Identificando a numeração e as alternativas corretas do gabarito anexado
                         </p>
                       </div>
                     </div>
@@ -1081,7 +1510,7 @@ export default function App() {
                           Pressione <span className="underline">Ctrl + V</span> para colar a Imagem do Gabarito
                         </p>
                         <p className="text-xs text-[#544973]">
-                          ou clique aqui / arraste um arquivo <strong>PDF</strong> ou <strong>Imagem (PNG, JPG)</strong> com o gabarito das questões 1 a {totalQuestions}.
+                          ou clique aqui / arraste um arquivo <strong>PDF</strong> ou <strong>Imagem (PNG, JPG)</strong> — a numeração das questões se adapta automaticamente ao gabarito anexado.
                         </p>
                       </div>
                     </div>
