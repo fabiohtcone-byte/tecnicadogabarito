@@ -1,0 +1,8 @@
+{
+  "name": "Treinador Técnica do Gabarito",
+  "description": "Folha de treino interativa para a Técnica do Gabarito com marcação em duas etapas (traço vertical e cruz) ao lado das alternativas e quadro de respostas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

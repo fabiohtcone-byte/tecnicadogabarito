@@ -1,0 +1,877 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import Tesseract from 'tesseract.js';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+export interface ExtractedItem {
+  question: number;
+  answer: string;
+  verticalStrokes?: string[];
+  crosses?: string[];
+}
+
+export const MAX_SUPPORTED_QUESTIONS = 70;
+
+/**
+ * Analisa texto extraído de um PDF, OCR de Imagem ou texto colado
+ * para identificar o gabarito das questões 1 até maxQuestions (padrão 70) (A, B, C, D ou E).
+ * Evita falsos positivos em títulos como "EDITAL Nº 2" ou "1 a 28".
+ */
+export function parseGabaritoText(
+  rawText: string,
+  maxQuestions: number = MAX_SUPPORTED_QUESTIONS
+): ExtractedItem[] {
+  const normalized = rawText
+    .replace(/\r\n/g, '\n')
+    .replace(/[—–]/g, '-')
+    // Remove expressões de cabeçalho comuns que causam falsos positivos (ex: "1 a 28", "Edital nº 2 - T...")
+    .replace(/\b\d+\s+a\s+\d+\b/gi, ' ')
+    .replace(/EDITAL\s+N[º°o]?\s*\d+/gi, ' ')
+    .replace(/PROVA\s+\d+/gi, ' ')
+    // Corrige erros comuns de OCR em números de questões
+    .replace(/\b0I\b/gi, '01')
+    .replace(/\b0l\b/gi, '01')
+    .replace(/\b1O\b/gi, '10')
+    .replace(/\bIO\b/gi, '10')
+    .replace(/\b2O\b/gi, '20')
+    .replace(/\b3O\b/gi, '30')
+    .replace(/\b4O\b/gi, '40')
+    .replace(/\b5O\b/gi, '50')
+    .replace(/\b6O\b/gi, '60')
+    .replace(/\b7O\b/gi, '70');
+
+  // 1) Padrão explícito com separador obrigatório (-, ., :, =, ), |):
+  // Ex: "1 - E", "2 - B", "21 - C", "70 - D", "Q01: C", "1) E"
+  const strictMap = new Map<number, string>();
+  const strictSeparatorRegex =
+    /(?:Q(?:UEST[ÃA]O)?\.?\s*)?\b0?([1-9]|[1-6][0-9]|70)\b\s*[\.\-\:\=\)\|]+\s*\b([A-E])\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = strictSeparatorRegex.exec(normalized)) !== null) {
+    const qNum = parseInt(match[1], 10);
+    const letter = match[2].toUpperCase();
+    if (qNum >= 1 && qNum <= maxQuestions && !strictMap.has(qNum)) {
+      strictMap.set(qNum, letter);
+    }
+  }
+
+  // 2) Padrão com espaço simples, exigindo que a letra seja MAIÚSCULA (A-E)
+  const spaceMap = new Map<number, string>(strictMap);
+  const uppercaseSpaceRegex =
+    /(?:Q(?:UEST[ÃA]O)?\.?\s*)?\b0?([1-9]|[1-6][0-9]|70)\b[\.\-\:\=\)\|\s]{1,4}\b([A-E])\b/g;
+  while ((match = uppercaseSpaceRegex.exec(normalized)) !== null) {
+    const qNum = parseInt(match[1], 10);
+    const letter = match[2];
+    if (qNum >= 1 && qNum <= maxQuestions && !spaceMap.has(qNum)) {
+      spaceMap.set(qNum, letter);
+    }
+  }
+
+  // 3) Padrão de tabela horizontal de gabarito (múltiplas linhas de números seguidas de linhas de letras):
+  // Linha 1: 1  2  3  ... 20
+  // Linha 2: E  E  B  ... D
+  // Linha 3: 21 22 23 ... 40
+  // Linha 4: B  E  C  ... C
+  const tableMap = new Map<number, string>();
+  const lines = normalized
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  for (let i = 0; i < lines.length - 1; i++) {
+    const nums = lines[i].match(/\b0?([1-9]|[1-6][0-9]|70)\b/g);
+    const lets = lines[i + 1].toUpperCase().match(/\b[A-E]\b/g);
+    if (nums && lets && nums.length >= 3 && lets.length >= Math.min(nums.length, 3)) {
+      const pairCount = Math.min(nums.length, lets.length);
+      for (let idx = 0; idx < pairCount; idx++) {
+        const qNum = parseInt(nums[idx], 10);
+        const letter = lets[idx];
+        if (qNum >= 1 && qNum <= maxQuestions && letter) {
+          tableMap.set(qNum, letter);
+        }
+      }
+    }
+  }
+
+  // Escolhe o mapa que identificou mais questões válidas (ou combina quando apropriado)
+  let bestMap = strictMap;
+  if (tableMap.size > bestMap.size) {
+    bestMap = tableMap;
+  }
+  if (spaceMap.size > bestMap.size && strictMap.size < 5) {
+    bestMap = spaceMap;
+  }
+
+  if (bestMap.size >= 3) {
+    return Array.from(bestMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([question, answer]) => ({ question, answer }));
+  }
+
+  // 4) Padrão de sequência direta de letras A-E digitadas pelo usuário (ex: "E B B A C C D E B A")
+  const standaloneLetters = normalized
+    .toUpperCase()
+    .split(/[\s,;:\-\|\(\)\[\]\/]+/)
+    .filter((tok) => /^[A-E]$/.test(tok));
+
+  if (
+    bestMap.size === 0 &&
+    standaloneLetters.length >= 1 &&
+    standaloneLetters.length <= 75
+  ) {
+    const items: ExtractedItem[] = [];
+    standaloneLetters.slice(0, maxQuestions).forEach((ans, idx) => {
+      items.push({ question: idx + 1, answer: ans });
+    });
+    return items;
+  }
+
+  if (bestMap.size > 0) {
+    return Array.from(bestMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([question, answer]) => ({ question, answer }));
+  }
+
+  return [];
+}
+
+/**
+ * Ordena os itens de texto de uma página PDF pela posição visual (de cima para baixo, da esquerda para a direita).
+ */
+function sortPdfTextItemsVisually(items: Array<{ str: string; x: number; y: number }>): string {
+  const sortedByY = [...items].sort((a, b) => b.y - a.y);
+  const rows: Array<{ y: number; items: Array<{ str: string; x: number }> }> = [];
+
+  for (const item of sortedByY) {
+    if (!item.str.trim()) continue;
+    const existingRow = rows.find((r) => Math.abs(r.y - item.y) <= 4.5);
+    if (existingRow) {
+      existingRow.items.push({ str: item.str, x: item.x });
+    } else {
+      rows.push({ y: item.y, items: [{ str: item.str, x: item.x }] });
+    }
+  }
+
+  const lines = rows.map((row) => {
+    row.items.sort((a, b) => a.x - b.x);
+    return row.items.map((it) => it.str.trim()).join(' ');
+  });
+
+  return lines.join('\n');
+}
+
+/**
+ * Extrai o gabarito das questões (até 70) de um arquivo PDF diretamente no navegador usando pdfjs-dist.
+ */
+export async function extractGabaritoFromPdfLocal(
+  file: File,
+  maxQuestions: number = MAX_SUPPORTED_QUESTIONS
+): Promise<ExtractedItem[]> {
+  const arrayBuffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+  let fullText = '';
+
+  const maxPages = Math.min(pdf.numPages, 12);
+  for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+    const page = await pdf.getPage(pageNum);
+    const textContent = await page.getTextContent();
+
+    const positionedItems: Array<{ str: string; x: number; y: number }> = [];
+    for (const item of textContent.items) {
+      if ('str' in item && Array.isArray(item.transform)) {
+        positionedItems.push({
+          str: item.str,
+          x: Number(item.transform[4]) || 0,
+          y: Number(item.transform[5]) || 0,
+        });
+      }
+    }
+
+    const pageOrderedText = sortPdfTextItemsVisually(positionedItems);
+    fullText += pageOrderedText + '\n';
+
+    const currentParsed = parseGabaritoText(fullText, maxQuestions);
+    if (currentParsed.length >= maxQuestions) {
+      return currentParsed;
+    }
+  }
+
+  const parsedFromText = parseGabaritoText(fullText, maxQuestions);
+  if (parsedFromText.length > 0) {
+    return parsedFromText;
+  }
+
+  // Se o PDF for uma imagem escaneada (sem texto selecionável), renderiza a página 1 em canvas e analisa
+  const firstPage = await pdf.getPage(1);
+  const viewport = firstPage.getViewport({ scale: 2.0 });
+  const canvas = document.createElement('canvas');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    await firstPage.render({ canvasContext: ctx, viewport, canvas }).promise;
+    const dataUrl = canvas.toDataURL('image/png');
+    return extractGabaritoFromImageLocal(dataUrl, maxQuestions);
+  }
+
+  return [];
+}
+
+/**
+ * Analisa uma imagem de gabarito (tabela horizontal em blocos de questões, texto via OCR ou grade 10x5).
+ */
+export async function extractGabaritoFromImageLocal(
+  source: File | string,
+  maxQuestions: number = MAX_SUPPORTED_QUESTIONS
+): Promise<ExtractedItem[]> {
+  // 1) Tenta primeiro o leitor estrutural de tabelas de gabarito (ex: tabelas de 20 colunas x 3 blocos = 60 questões, imune a marcações em vermelho e bordas)
+  const tableGridItems = await detectHorizontalTableGabarito(source, maxQuestions);
+  if (tableGridItems.length >= 5) {
+    return tableGridItems;
+  }
+
+  // 2) Tenta OCR via Tesseract.js
+  const result = await Tesseract.recognize(source, 'por+eng');
+  const ocrText = result.data.text || '';
+  const parsed = parseGabaritoText(ocrText, maxQuestions);
+  if (parsed.length >= tableGridItems.length && parsed.length > 0) {
+    return parsed;
+  }
+  if (tableGridItems.length > 0) {
+    return tableGridItems;
+  }
+
+  // 3) Tenta detectar círculos vermelhos em grade 10x5
+  const visualItems = await detectVisualGridAnswers(source);
+  if (visualItems.length > 0) {
+    return visualItems;
+  }
+
+  return [];
+}
+
+const ANSWER_LETTERS: ReadonlyArray<'A' | 'B' | 'C' | 'D' | 'E'> = ['A', 'B', 'C', 'D', 'E'];
+
+interface LetterTemplateSet {
+  letter: 'A' | 'B' | 'C' | 'D' | 'E';
+  patches: Float32Array[];
+}
+
+let cachedLetterTemplates: LetterTemplateSet[] | null = null;
+
+/**
+ * Identifica apenas anotações coloridas (caneta vermelha, cabeçalho azul, marca-texto verde)
+ * sem apagar pixels escuros de texto renderizado com ClearType (subpixel anti-aliasing).
+ */
+function isColoredAnnotation(r: number, g: number, b: number): boolean {
+  // Traços/círculos em vermelho/magenta (canal R alto e muito acima de G e B)
+  if (r > 115 && r - g > 45 && r - b > 45) return true;
+  // Faixas ou caneta azul (canal B alto e muito acima de R)
+  if (b > 95 && b - r > 40) return true;
+  // Caneta verde
+  if (g > 115 && g - r > 45 && g - b > 45) return true;
+  return false;
+}
+
+/**
+ * Encontra a caixa delimitadora (bounding box) do componente conectado principal da letra
+ * mais próximo ao centro da célula, ignorando artefatos nas bordas (ex: setas ou traços externos).
+ */
+function findPrimaryLetterBox(
+  inkGrid: Float32Array,
+  gridW: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): { minX: number; maxX: number; minY: number; maxY: number } | null {
+  const cw = x1 - x0 + 1;
+  const ch = y1 - y0 + 1;
+  if (cw < 4 || ch < 5) return null;
+
+  const visited = new Uint8Array(cw * ch);
+  const cx = (x0 + x1) / 2;
+  const cy = (y0 + y1) / 2;
+  const comps: Array<{
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    count: number;
+    score: number;
+  }> = [];
+
+  for (let ly = 0; ly < ch; ly++) {
+    for (let lx = 0; lx < cw; lx++) {
+      const lIdx = ly * cw + lx;
+      if (visited[lIdx]) continue;
+      if (inkGrid[(y0 + ly) * gridW + (x0 + lx)] <= 0.28) continue;
+
+      const queue: number[] = [lIdx];
+      visited[lIdx] = 1;
+      let head = 0;
+      let minX = x0 + lx;
+      let maxX = x0 + lx;
+      let minY = y0 + ly;
+      let maxY = y0 + ly;
+      let count = 0;
+      let sumX = 0;
+      let sumY = 0;
+
+      while (head < queue.length) {
+        const cur = queue[head++];
+        const curY = Math.floor(cur / cw);
+        const curX = cur - curY * cw;
+        const gx = x0 + curX;
+        const gy = y0 + curY;
+        count++;
+        sumX += gx;
+        sumY += gy;
+        if (gx < minX) minX = gx;
+        if (gx > maxX) maxX = gx;
+        if (gy < minY) minY = gy;
+        if (gy > maxY) maxY = gy;
+
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = curX + dx;
+            const ny = curY + dy;
+            if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) continue;
+            const nIdx = ny * cw + nx;
+            if (!visited[nIdx] && inkGrid[(y0 + ny) * gridW + (x0 + nx)] > 0.28) {
+              visited[nIdx] = 1;
+              queue.push(nIdx);
+            }
+          }
+        }
+      }
+
+      if (count >= 6) {
+        const distNorm = Math.hypot((sumX / count - cx) / cw, (sumY / count - cy) / ch);
+        const score = count / (1 + distNorm * 4);
+        comps.push({ minX, maxX, minY, maxY, count, score });
+      }
+    }
+  }
+
+  if (comps.length === 0) return null;
+  comps.sort((a, b) => b.score - a.score);
+  const primary = { ...comps[0] };
+
+  // Mescla pequenos traços próximos (ex: curva anti-aliased levemente separada) ao corpo da letra
+  const mergeMargin = Math.max(2, Math.round(cw * 0.05));
+  for (let i = 1; i < comps.length; i++) {
+    const c = comps[i];
+    const nearX = c.minX <= primary.maxX + mergeMargin && c.maxX >= primary.minX - mergeMargin;
+    const nearY = c.minY <= primary.maxY + mergeMargin && c.maxY >= primary.minY - mergeMargin;
+    if (nearX && nearY) {
+      primary.minX = Math.min(primary.minX, c.minX);
+      primary.maxX = Math.max(primary.maxX, c.maxX);
+      primary.minY = Math.min(primary.minY, c.minY);
+      primary.maxY = Math.max(primary.maxY, c.maxY);
+    }
+  }
+
+  if (primary.maxX - primary.minX < 3 || primary.maxY - primary.minY < 4) return null;
+  return primary;
+}
+
+/**
+ * Reamostra o caractere detectado para uma grade normalizada 16x16 (média 0, norma 1)
+ * para comparação via Correlação Cruzada Normalizada (NCC).
+ */
+function extractNormalizedGlyphPatch(
+  inkGrid: Float32Array,
+  gridW: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  size: number = 16,
+  useConnectedComponent: boolean = true
+): Float32Array | null {
+  let box: { minX: number; maxX: number; minY: number; maxY: number } | null = null;
+
+  if (useConnectedComponent) {
+    box = findPrimaryLetterBox(inkGrid, gridW, x0, y0, x1, y1);
+  } else {
+    let minX = x1;
+    let maxX = x0;
+    let minY = y1;
+    let maxY = y0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        if (inkGrid[y * gridW + x] > 0.28) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX > minX + 2 && maxY > minY + 3) {
+      box = { minX, maxX, minY, maxY };
+    }
+  }
+
+  if (!box) return null;
+
+  const { minX, maxX, minY, maxY } = box;
+  const bw = maxX - minX + 1;
+  const bh = maxY - minY + 1;
+  const patch = new Float32Array(size * size);
+
+  for (let py = 0; py < size; py++) {
+    const sy = minY + (py / (size - 1)) * (bh - 1);
+    const yFloor = Math.floor(sy);
+    const yCeil = Math.min(maxY, yFloor + 1);
+    const fy = sy - yFloor;
+
+    for (let px = 0; px < size; px++) {
+      const sx = minX + (px / (size - 1)) * (bw - 1);
+      const xFloor = Math.floor(sx);
+      const xCeil = Math.min(maxX, xFloor + 1);
+      const fx = sx - xFloor;
+
+      const v00 = inkGrid[yFloor * gridW + xFloor];
+      const v10 = inkGrid[yFloor * gridW + xCeil];
+      const v01 = inkGrid[yCeil * gridW + xFloor];
+      const v11 = inkGrid[yCeil * gridW + xCeil];
+      patch[py * size + px] =
+        v00 * (1 - fx) * (1 - fy) +
+        v10 * fx * (1 - fy) +
+        v01 * (1 - fx) * fy +
+        v11 * fx * fy;
+    }
+  }
+
+  let sum = 0;
+  for (let i = 0; i < patch.length; i++) sum += patch[i];
+  const mean = sum / patch.length;
+  let normSq = 0;
+  for (let i = 0; i < patch.length; i++) {
+    patch[i] -= mean;
+    normSq += patch[i] * patch[i];
+  }
+  const norm = Math.sqrt(normSq);
+  if (norm < 1e-6) return null;
+  for (let i = 0; i < patch.length; i++) {
+    patch[i] /= norm;
+  }
+  return patch;
+}
+
+/**
+ * Gera e mantém em cache modelos (templates) 16x16 das letras A, B, C, D e E
+ * em múltiplas famílias tipográficas (sans-serif negrito/normal e serifado).
+ */
+function getLetterTemplates(): LetterTemplateSet[] {
+  if (cachedLetterTemplates) return cachedLetterTemplates;
+
+  const fontSpecs = [
+    'bold 46px Arial, Helvetica, sans-serif',
+    '46px Arial, Helvetica, sans-serif',
+    'bold 46px Calibri, "Segoe UI", Roboto, sans-serif',
+    'bold 46px Georgia, "Times New Roman", serif',
+    '46px Georgia, "Times New Roman", serif',
+  ];
+
+  const canvas = document.createElement('canvas');
+  const size = 64;
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return [];
+
+  const sets: LetterTemplateSet[] = [];
+
+  for (const letter of ANSWER_LETTERS) {
+    const patches: Float32Array[] = [];
+    for (const font of fontSpecs) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = '#000000';
+      ctx.font = font;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(letter, size / 2, size / 2);
+
+      const data = ctx.getImageData(0, 0, size, size).data;
+      const ink = new Float32Array(size * size);
+      for (let i = 0; i < size * size; i++) {
+        const lum = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+        ink[i] = Math.max(0, (255 - lum) / 255);
+      }
+
+      const patch = extractNormalizedGlyphPatch(ink, size, 0, 0, size - 1, size - 1, 16, false);
+      if (patch) patches.push(patch);
+    }
+    sets.push({ letter, patches });
+  }
+
+  cachedLetterTemplates = sets;
+  return sets;
+}
+
+function dotProduct(a: Float32Array, b: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+  return sum;
+}
+
+/**
+ * Filtra divisórias verticais espúrias e interpola eventuais divisórias faltantes
+ * com base na largura mediana das colunas da tabela.
+ */
+function normalizeVerticalGridLines(
+  rawLines: Array<{ start: number; end: number }>
+): Array<{ start: number; end: number }> {
+  if (rawLines.length < 3) return rawLines;
+
+  const gaps: number[] = [];
+  for (let i = 0; i < rawLines.length - 1; i++) {
+    gaps.push(rawLines[i + 1].start - rawLines[i].end);
+  }
+  const sortedGaps = [...gaps].sort((a, b) => a - b);
+  const medianGap = sortedGaps[Math.floor(sortedGaps.length / 2)];
+  if (medianGap < 12) return rawLines;
+
+  const clean: Array<{ start: number; end: number }> = [rawLines[0]];
+  for (let i = 1; i < rawLines.length; i++) {
+    if (rawLines[i].start - clean[clean.length - 1].end >= medianGap * 0.45) {
+      clean.push(rawLines[i]);
+    }
+  }
+
+  const filled: Array<{ start: number; end: number }> = [clean[0]];
+  for (let i = 0; i < clean.length - 1; i++) {
+    const cur = clean[i];
+    const next = clean[i + 1];
+    const gap = next.start - cur.end;
+    const ratio = gap / medianGap;
+    if (ratio >= 1.65 && ratio <= 4.35) {
+      const steps = Math.round(ratio);
+      for (let s = 1; s < steps; s++) {
+        const pos = Math.round(cur.end + (gap * s) / steps);
+        filled.push({ start: pos, end: pos });
+      }
+    }
+    filled.push(next);
+  }
+  return filled;
+}
+
+/**
+ * Leitor estrutural de tabelas horizontais de gabarito (como quadros de 1..20, 21..40, 41..60):
+ * - Amplia automaticamente imagens pequenas (ex: JPG comprimido) para leitura precisa.
+ * - Detecta as linhas horizontais e verticais compartilhadas da grade (ignorando círculos vermelhos e faixas azuis).
+ * - Isola a letra no centro de cada célula preservando anti-aliasing ClearType e classifica (A, B, C, D ou E)
+ *   via Correlação Cruzada Normalizada (NCC) multi-fonte.
+ */
+async function detectHorizontalTableGabarito(
+  source: File | string,
+  maxQuestions: number
+): Promise<ExtractedItem[]> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const createdObjectUrl = typeof source === 'string' ? null : URL.createObjectURL(source);
+
+    const finish = (items: ExtractedItem[]) => {
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
+      }
+      resolve(items);
+    };
+
+    img.onload = () => {
+      try {
+        if (img.width < 120 || img.height < 40) {
+          finish([]);
+          return;
+        }
+
+        // Amplia imagens de baixa resolução (ex: prints JPG de ~860px) para evitar perda de detalhes nos caracteres
+        const scale = img.width < 1400 ? Math.min(3, Math.ceil(1600 / img.width)) : 1;
+        const width = img.width * scale;
+        const height = img.height * scale;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish([]);
+          return;
+        }
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+
+        // Mapa de intensidade de tinta escura (0 = fundo/anotação colorida, 1 = caractere preto)
+        const ink = new Float32Array(width * height);
+        for (let i = 0; i < width * height; i++) {
+          const r = pixels[i * 4];
+          const g = pixels[i * 4 + 1];
+          const b = pixels[i * 4 + 2];
+          if (isColoredAnnotation(r, g, b)) {
+            ink[i] = 0;
+          } else {
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            ink[i] = Math.max(0, Math.min(1, (220 - lum) / 200));
+          }
+        }
+
+        // 1. Detecta linhas horizontais da tabela (> 40% da largura com pixels escuros não coloridos)
+        const hLineRows: number[] = [];
+        for (let y = 0; y < height; y++) {
+          let darkCount = 0;
+          for (let x = 0; x < width; x++) {
+            const i = (y * width + x) * 4;
+            const r = pixels[i];
+            const g = pixels[i + 1];
+            const b = pixels[i + 2];
+            if (isColoredAnnotation(r, g, b)) continue;
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            if (lum < 210) darkCount++;
+          }
+          if (darkCount > width * 0.4) {
+            hLineRows.push(y);
+          }
+        }
+
+        const hLines: Array<{ start: number; end: number }> = [];
+        for (const y of hLineRows) {
+          if (!hLines.length || y - hLines[hLines.length - 1].end > 6) {
+            hLines.push({ start: y, end: y });
+          } else {
+            hLines[hLines.length - 1].end = y;
+          }
+        }
+
+        if (hLines.length < 3) {
+          finish([]);
+          return;
+        }
+
+        // 2. Encontra divisórias verticais presentes TANTO na faixa de números quanto na faixa de respostas
+        const findSharedVerticalLines = (
+          yTop0: number,
+          yTop1: number,
+          yBot0: number,
+          yBot1: number
+        ) => {
+          const hTop = yTop1 - yTop0;
+          const hBot = yBot1 - yBot0;
+          if (hTop < 12 || hBot < 12) return [];
+
+          const cols: number[] = [];
+          for (let x = 0; x < width; x++) {
+            let cTop = 0;
+            for (let y = yTop0; y <= yTop1; y++) {
+              const i = (y * width + x) * 4;
+              const r = pixels[i];
+              const g = pixels[i + 1];
+              const b = pixels[i + 2];
+              if (b > r + 25) continue;
+              const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+              if (lum < 216) cTop++;
+            }
+            if (cTop < hTop * 0.65) continue;
+
+            let cBot = 0;
+            for (let y = yBot0; y <= yBot1; y++) {
+              const i = (y * width + x) * 4;
+              const r = pixels[i];
+              const g = pixels[i + 1];
+              const b = pixels[i + 2];
+              if (b > r + 25) continue;
+              const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+              if (lum < 216) cBot++;
+            }
+            if (cBot >= hBot * 0.65) {
+              cols.push(x);
+            }
+          }
+
+          const vLines: Array<{ start: number; end: number }> = [];
+          for (const x of cols) {
+            if (!vLines.length || x - vLines[vLines.length - 1].end > 6) {
+              vLines.push({ start: x, end: x });
+            } else {
+              vLines[vLines.length - 1].end = x;
+            }
+          }
+          return normalizeVerticalGridLines(vLines);
+        };
+
+        const templates = getLetterTemplates();
+        if (templates.length === 0) {
+          finish([]);
+          return;
+        }
+
+        const extracted: ExtractedItem[] = [];
+        let currentQuestion = 1;
+
+        for (let i = 0; i < hLines.length - 2; i++) {
+          const vLines = findSharedVerticalLines(
+            hLines[i].end,
+            hLines[i + 1].start,
+            hLines[i + 1].end,
+            hLines[i + 2].start
+          );
+
+          // Uma faixa dupla válida de gabarito possui pelo menos 5 colunas (6 divisórias verticais)
+          if (vLines.length >= 6) {
+            const answerBandStart = hLines[i + 1].end;
+            const answerBandEnd = hLines[i + 2].start;
+            const numCols = vLines.length - 1;
+
+            for (let c = 0; c < numCols; c++) {
+              if (currentQuestion > maxQuestions) break;
+              const cellX0 = vLines[c].end;
+              const cellX1 = vLines[c + 1].start;
+              const padX = Math.max(2, Math.floor((cellX1 - cellX0) * 0.22));
+              const padY = Math.max(2, Math.floor((answerBandEnd - answerBandStart) * 0.14));
+
+              const patch = extractNormalizedGlyphPatch(
+                ink,
+                width,
+                cellX0 + padX,
+                answerBandStart + padY,
+                cellX1 - padX,
+                answerBandEnd - padY,
+                16,
+                true
+              );
+
+              if (patch) {
+                let bestLetter: 'A' | 'B' | 'C' | 'D' | 'E' | null = null;
+                let bestScore = -Infinity;
+
+                for (const tpl of templates) {
+                  for (const tp of tpl.patches) {
+                    const score = dotProduct(patch, tp);
+                    if (score > bestScore) {
+                      bestScore = score;
+                      bestLetter = tpl.letter;
+                    }
+                  }
+                }
+
+                if (bestLetter && bestScore >= 0.36) {
+                  extracted.push({
+                    question: currentQuestion,
+                    answer: bestLetter,
+                  });
+                }
+              }
+
+              currentQuestion++;
+            }
+
+            // Avança para depois desta faixa dupla (linha de número + linha de letra)
+            i += 1;
+          }
+        }
+
+        finish(extracted);
+      } catch {
+        finish([]);
+      }
+    };
+
+    img.onerror = () => finish([]);
+    img.src = typeof source === 'string' ? source : (createdObjectUrl as string);
+  });
+}
+
+/**
+ * Detecta marcações (como círculos vermelhos) em imagens de tabelas 10x5
+ */
+async function detectVisualGridAnswers(source: File | string): Promise<ExtractedItem[]> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve([]);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+
+        const letters: Array<'A' | 'B' | 'C' | 'D' | 'E'> = ['A', 'B', 'C', 'D', 'E'];
+        const detected: ExtractedItem[] = [];
+
+        const gridLeft = img.width * 0.11;
+        const gridRight = img.width * 0.96;
+        const gridTop = img.height * 0.09;
+        const gridBottom = img.height * 0.85;
+
+        const colWidth = (gridRight - gridLeft) / 5;
+        const rowHeight = (gridBottom - gridTop) / 10;
+
+        for (let q = 1; q <= 10; q++) {
+          let bestCol = -1;
+          let maxRedPixels = 0;
+
+          for (let c = 0; c < 5; c++) {
+            const cellX = Math.floor(gridLeft + c * colWidth + colWidth * 0.2);
+            const cellY = Math.floor(gridTop + (q - 1) * rowHeight + rowHeight * 0.15);
+            const cellW = Math.max(1, Math.floor(colWidth * 0.6));
+            const cellH = Math.max(1, Math.floor(rowHeight * 0.7));
+
+            const imgData = ctx.getImageData(cellX, cellY, cellW, cellH).data;
+            let redCount = 0;
+
+            for (let i = 0; i < imgData.length; i += 4) {
+              const r = imgData[i];
+              const g = imgData[i + 1];
+              const b = imgData[i + 2];
+              if (r > 170 && g < 75 && b < 75) {
+                redCount++;
+              }
+            }
+
+            if (redCount > maxRedPixels && redCount > 15) {
+              maxRedPixels = redCount;
+              bestCol = c;
+            }
+          }
+
+          if (bestCol !== -1) {
+            detected.push({ question: q, answer: letters[bestCol] });
+          }
+        }
+
+        resolve(detected);
+      } catch {
+        resolve([]);
+      }
+    };
+    img.onerror = () => resolve([]);
+
+    if (typeof source === 'string') {
+      img.src = source;
+    } else {
+      img.src = URL.createObjectURL(source);
+    }
+  });
+}
