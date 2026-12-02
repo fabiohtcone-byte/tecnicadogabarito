@@ -1122,8 +1122,8 @@ async function detectVerticalColumnsGabarito(
           return;
         }
 
-        // Amplia imagens estreitas (ex: 163x662) para ~3x visando nitidez máxima no NCC
-        const scale = img.width < 450 ? 3 : img.width < 900 ? 2 : 1;
+        // Amplia imagens pequenas/médias (ex: 163x662 ou 643x185) em 3x visando nitidez máxima no NCC
+        const scale = img.width < 900 ? 3 : img.width < 1350 ? 2 : 1;
         const width = img.width * scale;
         const height = img.height * scale;
 
@@ -1144,31 +1144,50 @@ async function detectVerticalColumnsGabarito(
 
         const pixels = ctx.getImageData(0, 0, width, height).data;
 
-        // 1) Calcula grade de luminância
+        // 1) Calcula grade de luminância e identifica faixas horizontais de cabeçalho azul escuro (ex: "Língua Portuguesa", "Língua Inglesa")
         const lumGrid = new Uint8Array(width * height);
-        for (let i = 0; i < width * height; i++) {
-          lumGrid[i] = Math.round(
-            0.299 * pixels[i * 4] + 0.587 * pixels[i * 4 + 1] + 0.114 * pixels[i * 4 + 2]
-          );
+        const isHeaderBand = new Uint8Array(height);
+        for (let y = 0; y < height; y++) {
+          let blueCount = 0;
+          for (let x = 0; x < width; x++) {
+            const i = (y * width + x) * 4;
+            const r = pixels[i];
+            const g = pixels[i + 1];
+            const b = pixels[i + 2];
+            lumGrid[y * width + x] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+            if (b > 95 && b - r > 35) {
+              blueCount++;
+            }
+          }
+          if (blueCount > width * 0.35) {
+            isHeaderBand[y] = 1;
+          }
         }
 
-        // 2) Detecta e remove linhas contínuas de borda vertical (ex: borda lateral da tabela no meio da imagem com margem extra)
+        // 2) Detecta e remove linhas contínuas de borda vertical (ex: divisórias verticais entre colunas da tabela)
         const isVBorder = new Uint8Array(width);
         for (let x = 0; x < width; x++) {
           let dark = 0;
+          let nonHeaderH = 0;
           for (let y = 0; y < height; y++) {
+            if (isHeaderBand[y]) continue;
+            nonHeaderH++;
             if (lumGrid[y * width + x] < 165) dark++;
           }
-          if (dark > height * 0.55) {
+          if (nonHeaderH > 0 && dark > nonHeaderH * 0.45) {
             for (let dx = -scale; dx <= scale; dx++) {
               if (x + dx >= 0 && x + dx < width) isVBorder[x + dx] = 1;
             }
           }
         }
 
-        // 3) Detecta e remove linhas contínuas de borda horizontal (ex: topo/base da tabela)
+        // 3) Detecta e remove linhas contínuas de borda horizontal e faixas de cabeçalho azul
         const isHBorder = new Uint8Array(height);
         for (let y = 0; y < height; y++) {
+          if (isHeaderBand[y]) {
+            isHBorder[y] = 1;
+            continue;
+          }
           let dark = 0;
           for (let x = 0; x < width; x++) {
             if (!isVBorder[x] && lumGrid[y * width + x] < 165) dark++;
@@ -1183,6 +1202,7 @@ async function detectVerticalColumnsGabarito(
         // 4) Normalização por luminância de fundo em janela horizontal local (remove listras zebradas azuis/cinzas mesmo com margem branca lateral)
         const ink = new Float32Array(width * height);
         const winR = 22 * scale;
+        const sampleStep = Math.max(1, scale * 2);
         for (let y = 0; y < height; y++) {
           if (isHBorder[y]) continue;
           for (let x = 0; x < width; x++) {
@@ -1193,7 +1213,8 @@ async function detectVerticalColumnsGabarito(
             const b = pixels[i + 2];
             if (
               (r > 115 && r - g > 45 && r - b > 45) ||
-              (g > 115 && g - r > 45 && g - b > 45)
+              (g > 115 && g - r > 45 && g - b > 45) ||
+              (b > 95 && b - r > 40)
             ) {
               ink[y * width + x] = 0;
               continue;
@@ -1201,7 +1222,7 @@ async function detectVerticalColumnsGabarito(
             const x0 = Math.max(0, x - winR);
             const x1 = Math.min(width - 1, x + winR);
             const samples: number[] = [];
-            for (let sx = x0; sx <= x1; sx += scale) {
+            for (let sx = x0; sx <= x1; sx += sampleStep) {
               if (!isVBorder[sx]) samples.push(lumGrid[y * width + sx]);
             }
             samples.sort((a, b) => a - b);
@@ -1240,14 +1261,14 @@ async function detectVerticalColumnsGabarito(
         }
 
         const textRows = rawRows.filter((r) => r.end - r.start + 1 >= 5 * scale);
-        if (textRows.length < 4) {
+        if (textRows.length < 2) {
           finish([]);
           return;
         }
 
-        // Detecta faixas verticais correspondentes às colunas (número, hífen opcional, letra)
+        // Detecta faixas verticais correspondentes às colunas (dígitos, hífen "-", letra)
         const rawCols: Array<{ start: number; end: number }> = [];
-        const minColInk = Math.max(10, textRows.length * 2);
+        const minColInk = Math.max(8, textRows.length * 2);
         for (let x = borderPad; x < width - borderPad; x++) {
           if (colInk[x] >= minColInk) {
             if (!rawCols.length || x - rawCols[rawCols.length - 1].end > 2 * scale) {
@@ -1263,28 +1284,70 @@ async function detectVerticalColumnsGabarito(
           return;
         }
 
-        // Agrupa colunas em blocos de (coluna de número, [separador "-"], coluna de letra)
-        const isDashColumn = (c: { start: number; end: number }) =>
-          c.end - c.start + 1 <= 5 * scale;
-
-        const colGroups: Array<Array<{ start: number; end: number }>> = [];
-        let curGroup: Array<{ start: number; end: number }> = [];
-        for (const c of rawCols) {
-          const isDash = isDashColumn(c);
-          if (curGroup.length === 0) {
-            curGroup.push(c);
-          } else {
-            const nonDashCount = curGroup.filter((g) => !isDashColumn(g)).length;
-            if (nonDashCount >= 2 && !isDash) {
-              colGroups.push(curGroup);
-              curGroup = [c];
-            } else {
-              curGroup.push(c);
+        // Identifica colunas de hífen ("-") pela largura estreita e espessura vertical reduzida em cada linha
+        const isDashColumn = (c: { start: number; end: number }) => {
+          const w = c.end - c.start + 1;
+          if (w > 6 * scale) return false;
+          let dashRowCount = 0;
+          for (const r of textRows) {
+            let minY = height;
+            let maxY = 0;
+            for (let y = r.start; y <= r.end; y++) {
+              for (let x = c.start; x <= c.end; x++) {
+                if (ink[y * width + x] > 0.3) {
+                  if (y < minY) minY = y;
+                  if (y > maxY) maxY = y;
+                }
+              }
+            }
+            if (maxY >= minY && maxY - minY + 1 <= 4.5 * scale) {
+              dashRowCount++;
             }
           }
+          return dashRowCount >= Math.ceil(textRows.length * 0.5);
+        };
+
+        // Monta pares de colunas (numCol, letCol) ancorados em cada coluna de hífen "-"
+        // (une automaticamente colunas de dezenas e unidades que estejam separadas antes do hífen)
+        const dashIndices = rawCols
+          .map((c, idx) => (isDashColumn(c) ? idx : -1))
+          .filter((idx) => idx !== -1);
+
+        const colPairs: Array<{
+          numCol: { start: number; end: number };
+          letCol: { start: number; end: number };
+        }> = [];
+
+        if (dashIndices.length >= 1) {
+          for (let k = 0; k < dashIndices.length; k++) {
+            const dIdx = dashIndices[k];
+            const prevLetterIdx = k > 0 ? dashIndices[k - 1] + 1 : -1;
+            const numStartIdx = prevLetterIdx + 1;
+            if (numStartIdx <= dIdx - 1 && dIdx + 1 < rawCols.length) {
+              colPairs.push({
+                numCol: {
+                  start: rawCols[numStartIdx].start,
+                  end: rawCols[dIdx - 1].end,
+                },
+                letCol: {
+                  start: rawCols[dIdx + 1].start,
+                  end: rawCols[dIdx + 1].end,
+                },
+              });
+            }
+          }
+        } else {
+          for (let idx = 0; idx + 1 < rawCols.length; idx += 2) {
+            colPairs.push({
+              numCol: rawCols[idx],
+              letCol: rawCols[idx + 1],
+            });
+          }
         }
-        if (curGroup.length > 0) {
-          colGroups.push(curGroup);
+
+        if (colPairs.length === 0) {
+          finish([]);
+          return;
         }
 
         const letterTemplates = getLetterTemplates();
@@ -1294,26 +1357,26 @@ async function detectVerticalColumnsGabarito(
           return;
         }
 
-        const extractedMap = new Map<number, string>();
-        let fallbackNextStart = 1;
+        const numRows = textRows.length;
+        const numColPairs = colPairs.length;
+        const minDigitH = Math.max(6, 4 * scale);
 
-        for (const grp of colGroups) {
-          const nonDash = grp.filter((g) => !isDashColumn(g));
-          if (nonDash.length < 2) continue;
+        const detectedNums: Array<Array<number | null>> = Array.from({ length: numRows }, () =>
+          Array(numColPairs).fill(null)
+        );
+        const detectedLets: Array<Array<string | null>> = Array.from({ length: numRows }, () =>
+          Array(numColPairs).fill(null)
+        );
 
-          const numCol = nonDash[0];
-          const letCol = nonDash[nonDash.length - 1];
+        for (let rIdx = 0; rIdx < numRows; rIdx++) {
+          const r = textRows[rIdx];
+          const y0 = Math.max(0, r.start - 2 * scale);
+          const y1 = Math.min(height - 1, r.end + 2 * scale);
 
-          const votes = new Map<number, number>();
-          const rowAnswers: Array<string | null> = [];
-          const minDigitH = Math.max(6, 4 * scale);
+          for (let cIdx = 0; cIdx < numColPairs; cIdx++) {
+            const { numCol, letCol } = colPairs[cIdx];
 
-          for (let rIdx = 0; rIdx < textRows.length; rIdx++) {
-            const r = textRows[rIdx];
-            const y0 = Math.max(0, r.start - 2 * scale);
-            const y1 = Math.min(height - 1, r.end + 2 * scale);
-
-            const detectedNum = readNumberInBox(
+            detectedNums[rIdx][cIdx] = readNumberInBox(
               ink,
               width,
               Math.max(0, numCol.start - 2 * scale),
@@ -1324,14 +1387,6 @@ async function detectVerticalColumnsGabarito(
               digitTemplates
             );
 
-            if (detectedNum !== null) {
-              const startCandidate = detectedNum - rIdx;
-              if (startCandidate >= 1 && startCandidate <= maxQuestionNumber) {
-                votes.set(startCandidate, (votes.get(startCandidate) || 0) + 1);
-              }
-            }
-
-            // Caixa delimitadora da letra na célula de resposta
             const lx0 = Math.max(0, letCol.start - 2 * scale);
             const lx1 = Math.min(width - 1, letCol.end + 2 * scale);
             let minX = width;
@@ -1349,41 +1404,98 @@ async function detectVerticalColumnsGabarito(
               }
             }
 
-            let letter: string | null = null;
             if (maxX > minX + 2 && maxY > minY + 4) {
               const patch = extractPatchFromBox(ink, width, minX, minY, maxX, maxY, 16);
               if (patch) {
                 const match = matchBestTemplate(patch, letterTemplates);
                 if (match.char && match.score >= 0.3) {
-                  letter = match.char;
+                  detectedLets[rIdx][cIdx] = match.char;
                 }
               }
             }
-            rowAnswers.push(letter);
           }
+        }
 
-          let winningStart = fallbackNextStart;
-          let maxVotes = 0;
-          for (const [candidate, count] of votes.entries()) {
-            if (count > maxVotes) {
-              maxVotes = count;
-              winningStart = candidate;
+        // Modo A: Sequência VERTICAL coluna por coluna (ex: 21..45 na col 1 e 46..70 na col 2)
+        let verticalScore = 0;
+        const verticalStarts: number[] = [];
+        let fallbackVertStart = 1;
+        for (let cIdx = 0; cIdx < numColPairs; cIdx++) {
+          const votes = new Map<number, number>();
+          for (let rIdx = 0; rIdx < numRows; rIdx++) {
+            const dNum = detectedNums[rIdx][cIdx];
+            if (dNum !== null) {
+              const cand = dNum - rIdx;
+              if (cand >= 1 && cand <= maxQuestionNumber) {
+                votes.set(cand, (votes.get(cand) || 0) + 1);
+              }
             }
           }
-
-          if (maxVotes < 2 && extractedMap.size === 0) {
-            // Se não conseguiu identificar com confiança o número inicial do bloco, ignora este bloco
-            continue;
-          }
-
-          rowAnswers.forEach((ans, idx) => {
-            const qNum = winningStart + idx;
-            if (ans && qNum >= 1 && qNum <= maxQuestionNumber) {
-              extractedMap.set(qNum, ans);
+          let bestStart = fallbackVertStart;
+          let maxV = 0;
+          for (const [cand, v] of votes.entries()) {
+            if (v > maxV) {
+              maxV = v;
+              bestStart = cand;
             }
-          });
+          }
+          verticalScore += maxV;
+          verticalStarts.push(bestStart);
+          fallbackVertStart = bestStart + numRows;
+        }
 
-          fallbackNextStart = winningStart + textRows.length;
+        // Modo B: Sequência HORIZONTAL linha por linha (ex: 1..5 na linha 1, 6..10 na linha 2, 11..15 na linha 3, 16..20 na linha 4)
+        let horizontalScore = 0;
+        const horizontalStarts: number[] = [];
+        let fallbackHorizStart = 1;
+        for (let rIdx = 0; rIdx < numRows; rIdx++) {
+          const votes = new Map<number, number>();
+          for (let cIdx = 0; cIdx < numColPairs; cIdx++) {
+            const dNum = detectedNums[rIdx][cIdx];
+            if (dNum !== null) {
+              const cand = dNum - cIdx;
+              if (cand >= 1 && cand <= maxQuestionNumber) {
+                votes.set(cand, (votes.get(cand) || 0) + 1);
+              }
+            }
+          }
+          let bestStart = fallbackHorizStart;
+          let maxV = 0;
+          for (const [cand, v] of votes.entries()) {
+            if (v > maxV) {
+              maxV = v;
+              bestStart = cand;
+            }
+          }
+          horizontalScore += maxV;
+          horizontalStarts.push(bestStart);
+          fallbackHorizStart = bestStart + numColPairs;
+        }
+
+        const extractedMap = new Map<number, string>();
+
+        if (horizontalScore > verticalScore && horizontalScore >= 3) {
+          for (let rIdx = 0; rIdx < numRows; rIdx++) {
+            const rowStart = horizontalStarts[rIdx];
+            for (let cIdx = 0; cIdx < numColPairs; cIdx++) {
+              const qNum = rowStart + cIdx;
+              const ans = detectedLets[rIdx][cIdx];
+              if (ans && qNum >= 1 && qNum <= maxQuestionNumber) {
+                extractedMap.set(qNum, ans);
+              }
+            }
+          }
+        } else if (verticalScore >= 2) {
+          for (let cIdx = 0; cIdx < numColPairs; cIdx++) {
+            const colStart = verticalStarts[cIdx];
+            for (let rIdx = 0; rIdx < numRows; rIdx++) {
+              const qNum = colStart + rIdx;
+              const ans = detectedLets[rIdx][cIdx];
+              if (ans && qNum >= 1 && qNum <= maxQuestionNumber) {
+                extractedMap.set(qNum, ans);
+              }
+            }
+          }
         }
 
         const results = Array.from(extractedMap.entries())
