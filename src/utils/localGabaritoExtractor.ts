@@ -5,7 +5,7 @@
 
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import Tesseract from 'tesseract.js';
+import Tesseract, { PSM } from 'tesseract.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -47,7 +47,11 @@ export function parseGabaritoText(
     .replace(/\b6O\b/gi, '60')
     .replace(/\b7O\b/gi, '70')
     .replace(/\b8O\b/gi, '80')
-    .replace(/\b9O\b/gi, '90');
+    .replace(/\b9O\b/gi, '90')
+    // Corrige leituras de OCR em que o número da questão virou texto (ex: "1n- E" → "11- E",
+    // "U- A" → "11- A"). A correção é contextual: só aplica quando seguida de separador + letra A-E,
+    // para não afetar palavras legítimas do texto.
+    .replace(/\b(?:1[nlIi]|ln|In|Il|lI|ll|U)\b(?=\s*[\.\-\:\=\)\|]\s*[A-E]\b)/gi, '11');
 
   // 1) Padrão explícito com separador obrigatório (-, ., :, =, ), |):
   // Ex: "21 - B", "46 - A", "70 - E", "Q01: C", "1) E"
@@ -230,6 +234,142 @@ export async function extractGabaritoFromPdfLocal(
  * 3) OCR via Tesseract.js
  * 4) Grade visual 10x5 com círculos vermelhos
  */
+/**
+ * Mescla duas listas de itens extraídos, unindo por número da questão.
+ * Itens da lista `primary` (OCR por faixas, mais confiável por linha) prevalecem em conflitos.
+ */
+function mergeExtractedItems(
+  primary: ExtractedItem[],
+  secondary: ExtractedItem[]
+): ExtractedItem[] {
+  if (primary.length === 0) return secondary;
+  if (secondary.length === 0) return primary;
+  const map = new Map<number, string>();
+  for (const it of secondary) map.set(it.question, it.answer);
+  for (const it of primary) map.set(it.question, it.answer);
+  return Array.from(map.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([question, answer]) => ({ question, answer }));
+}
+
+/**
+ * Carrega uma imagem (File ou dataURL/URL) em um canvas para análise de pixels.
+ */
+async function loadSourceToCanvas(source: File | string): Promise<HTMLCanvasElement | null> {
+  try {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+
+    if (typeof source === 'string') {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Falha ao carregar a imagem.'));
+        el.src = source;
+      });
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      if (canvas.width < 1 || canvas.height < 1) return null;
+      ctx.drawImage(img, 0, 0);
+    } else {
+      const bitmap = await createImageBitmap(source);
+      try {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        if (canvas.width < 1 || canvas.height < 1) return null;
+        ctx.drawImage(bitmap, 0, 0);
+      } finally {
+        bitmap.close();
+      }
+    }
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * OCR por faixas de linhas: detecta bandas horizontais de texto via projeção de pixels
+ * escuros, recorta cada banda com upscale 3x e aplica OCR em cada uma separadamente.
+ *
+ * Motivação: o layout analysis do Tesseract (PSM automático) tende a DESCARTAR linhas de
+ * tabelas com fundo zebrado/colorido (ex: gabaritos com células alternadas lavanda/branco),
+ * lendo apenas parte das questões. Isolar cada linha de texto e ampliar 3x elimina esse
+ * problema e também reduz confusões de caracteres (ex: "11" lido como "1n").
+ */
+async function ocrByRowBands(source: File | string): Promise<string> {
+  const canvas = await loadSourceToCanvas(source);
+  if (!canvas) return '';
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return '';
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 20 || h < 8) return '';
+
+  const imageData = ctx.getImageData(0, 0, w, h);
+  const px = imageData.data;
+
+  // Projeção horizontal: quantidade de pixels escuros por linha da imagem
+  const darkCount = new Int32Array(h);
+  for (let y = 0; y < h; y++) {
+    let count = 0;
+    const rowOffset = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      const off = rowOffset + x * 4;
+      const lum = 0.299 * px[off] + 0.587 * px[off + 1] + 0.114 * px[off + 2];
+      if (lum < 140) count++;
+    }
+    darkCount[y] = count;
+  }
+
+  // Bandas de texto: linhas com pixels escuros suficientes, excluindo faixas sólidas escuras
+  // (cabeçalhos/bordas com fundo azul-marinho, ex: "Língua Portuguesa", que não têm gabarito)
+  const minTextDark = Math.max(6, Math.round(w * 0.01));
+  const solidFraction = 0.6;
+  const bands: Array<{ y0: number; y1: number }> = [];
+  let start = -1;
+  let last = -1;
+  for (let y = 0; y < h; y++) {
+    const isTextRow = darkCount[y] > minTextDark && darkCount[y] / w < solidFraction;
+    if (isTextRow) {
+      if (start < 0) start = y;
+      last = y;
+    } else if (start >= 0 && y - last > 8) {
+      bands.push({ y0: start, y1: last });
+      start = -1;
+    }
+  }
+  if (start >= 0) bands.push({ y0: start, y1: last });
+  if (bands.length === 0 || bands.length > 90) return '';
+
+  const worker = await Tesseract.createWorker('por+eng');
+  try {
+    await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
+    const texts: string[] = [];
+    for (const band of bands) {
+      const y0 = Math.max(0, band.y0 - 4);
+      const y1 = Math.min(h, band.y1 + 5);
+      const bandHeight = y1 - y0;
+      if (bandHeight < 8) continue;
+      const scale = 3;
+      const bandCanvas = document.createElement('canvas');
+      bandCanvas.width = Math.round(w * scale);
+      bandCanvas.height = Math.round(bandHeight * scale);
+      const bandCtx = bandCanvas.getContext('2d');
+      if (!bandCtx) continue;
+      bandCtx.imageSmoothingEnabled = true;
+      bandCtx.drawImage(canvas, 0, y0, w, bandHeight, 0, 0, bandCanvas.width, bandCanvas.height);
+      const { data: bandData } = await worker.recognize(bandCanvas);
+      const bandText = (bandData.text || '').trim();
+      if (bandText.length > 0) texts.push(bandText);
+    }
+    return texts.join('\n');
+  } finally {
+    await worker.terminate();
+  }
+}
+
 export async function extractGabaritoFromImageLocal(
   source: File | string,
   maxQuestionNumber: number = MAX_QUESTION_NUMBER
@@ -246,12 +386,33 @@ export async function extractGabaritoFromImageLocal(
     return verticalColumnItems;
   }
 
-  // 3) Tenta OCR via Tesseract.js
+  // 3) OCR via Tesseract.js
+  // 3a) OCR por faixas de linhas (robusto a linhas zebradas/fundos coloridos que o Tesseract descarta)
+  let bandParsed: ExtractedItem[] = [];
+  try {
+    const bandText = await ocrByRowBands(source);
+    if (bandText.trim().length > 0) {
+      bandParsed = parseGabaritoText(bandText, maxQuestionNumber);
+    }
+  } catch {
+    // Falha na segmentação por faixas não deve bloquear o OCR tradicional
+  }
+
+  // 3b) OCR da imagem inteira (comportamento original, mantido como rede de segurança)
   const result = await Tesseract.recognize(source, 'por+eng');
   const ocrText = result.data.text || '';
   const parsed = parseGabaritoText(ocrText, maxQuestionNumber);
-  if (parsed.length >= Math.max(tableGridItems.length, verticalColumnItems.length) && parsed.length > 0) {
-    return parsed;
+
+  // 3c) Usa o melhor resultado OCR: união por questão (faixas prevalecem) ou o maior conjunto
+  const merged = mergeExtractedItems(bandParsed, parsed);
+  const ocrBest =
+    merged.length >= bandParsed.length && merged.length >= parsed.length
+      ? merged
+      : bandParsed.length >= parsed.length
+        ? bandParsed
+        : parsed;
+  if (ocrBest.length >= Math.max(tableGridItems.length, verticalColumnItems.length) && ocrBest.length > 0) {
+    return ocrBest;
   }
   if (verticalColumnItems.length > 0) {
     return verticalColumnItems;

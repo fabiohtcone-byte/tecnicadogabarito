@@ -39,6 +39,9 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // Permite acesso via domínios de preview do sandbox (ex: preview-*.space-z.ai)
+      allowedHosts: true as const,
+      host: true,
     },
   };
 });

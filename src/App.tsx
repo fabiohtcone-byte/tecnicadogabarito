@@ -77,6 +77,22 @@ function createEmptyQuestionCircled(): QuestionCircled {
   return initial;
 }
 
+// Gabarito pré-carregado (Língua Portuguesa Q1–10 e Língua Inglesa Q11–20)
+const PRELOADED_GABARITO: Record<number, OptionLetter> = {
+  1: 'E', 2: 'B', 3: 'B', 4: 'A', 5: 'C',
+  6: 'C', 7: 'D', 8: 'E', 9: 'B', 10: 'A',
+  11: 'E', 12: 'D', 13: 'E', 14: 'A', 15: 'D',
+  16: 'E', 17: 'C', 18: 'C', 19: 'B', 20: 'C',
+};
+
+function createPreloadedQuestionCircled(): QuestionCircled {
+  const initial = createEmptyQuestionCircled();
+  for (const [qStr, ans] of Object.entries(PRELOADED_GABARITO)) {
+    initial[Number(qStr)] = ans;
+  }
+  return initial;
+}
+
 /**
  * Distribui a lista de números de questões em 5 colunas seguindo a sequência na horizontal
  * (da esquerda para a direita em cada linha: Q1, Q2, Q3, Q4, Q5 na 1ª linha; Q6..Q10 na 2ª linha, etc.)
@@ -253,11 +269,11 @@ const QuestionOptionItem: React.FC<QuestionOptionItemProps> = ({
 
 export default function App() {
   const [startQuestion, setStartQuestion] = useState<number>(1);
-  const [totalQuestions, setTotalQuestions] = useState<number>(10);
+  const [totalQuestions, setTotalQuestions] = useState<number>(20);
   const [questionMarks, setQuestionMarks] = useState<QuestionMarks>(createEmptyQuestionMarks);
-  const [circledByQuestion, setCircledByQuestion] = useState<QuestionCircled>(createEmptyQuestionCircled);
+  const [circledByQuestion, setCircledByQuestion] = useState<QuestionCircled>(createPreloadedQuestionCircled);
   // Armazena o gabarito extraído do arquivo anexado (PDF / Imagem / Texto) para o botão "Corrigir com o Gabarito Anexado"
-  const [attachedGabaritoKey, setAttachedGabaritoKey] = useState<QuestionCircled>(createEmptyQuestionCircled);
+  const [attachedGabaritoKey, setAttachedGabaritoKey] = useState<QuestionCircled>(createPreloadedQuestionCircled);
   const [isCorrectionActive, setIsCorrectionActive] = useState<boolean>(false);
   // Marcações locais independentes nas letras A) a E) do contador superior direito
   const [counterLetterMarks, setCounterLetterMarks] = useState<Record<OptionLetter, boolean>>({
@@ -272,9 +288,9 @@ export default function App() {
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
   const [extractionError, setExtractionError] = useState<string | null>(null);
   const [extractionSuccess, setExtractionSuccess] = useState<string | null>(null);
-  const [attachedPreviewUrl, setAttachedPreviewUrl] = useState<string | null>(null);
-  const [attachedFileName, setAttachedFileName] = useState<string | null>(null);
-  const [attachedMimeType, setAttachedMimeType] = useState<string | null>(null);
+  const [attachedPreviewUrl, setAttachedPreviewUrl] = useState<string | null>('/gabarito-preload.png');
+  const [attachedFileName, setAttachedFileName] = useState<string | null>('gabarito_portugues_ingles.png');
+  const [attachedMimeType, setAttachedMimeType] = useState<string | null>('image/png');
   const [pastedTextInput, setPastedTextInput] = useState<string>('');
   const [isDraggingOver, setIsDraggingOver] = useState<boolean>(false);
 
@@ -753,10 +769,24 @@ export default function App() {
     }));
   };
 
-  // Reinicia as marcações das questões (mantendo o arquivo de gabarito anexado caso queira corrigir novamente)
+  // Reinicia TUDO: marcações das questões, correção, texto colado e o GABARITO ANEXADO
+  // (assim o card "Referência", que é calculado a partir do gabarito, também é limpo)
   const handleResetAll = () => {
+    extractionRunIdRef.current++;
+    setIsExtracting(false);
+    if (attachedPreviewUrl) {
+      URL.revokeObjectURL(attachedPreviewUrl);
+    }
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
     setQuestionMarks(createEmptyQuestionMarks());
     setCircledByQuestion(createEmptyQuestionCircled());
+    setAttachedGabaritoKey(createEmptyQuestionCircled());
+    setAttachedPreviewUrl(null);
+    setAttachedFileName(null);
+    setAttachedMimeType(null);
+    setPastedTextInput('');
     setCounterLetterMarks({ A: false, B: false, C: false, D: false, E: false });
     setIsCorrectionActive(false);
     setExtractionError(null);
@@ -867,15 +897,21 @@ export default function App() {
     }
 
     // Quantidade de letras distintas (ex: 4 para A-D ou 5 para A-E) pertencentes ao gabarito
+    // Quando NÃO há gabarito anexado (limpo), não inventa letras: tudo fica zerado e o card "Referência" é ocultado
     const presentGabaritoLetters = LETTERS.filter((l) => gabaritoLetterCounts[l] > 0);
-    const distinctGabaritoLetters =
-      presentGabaritoLetters.length >= 2 ? presentGabaritoLetters.length : LETTERS.length;
+    const hasAnyGabaritoLetter = totalGabaritoCount > 0;
+    const distinctGabaritoLetters = hasAnyGabaritoLetter
+      ? presentGabaritoLetters.length >= 2
+        ? presentGabaritoLetters.length
+        : LETTERS.length
+      : 0;
 
     const totalQuestionsInInterval = activeQuestionNumbers.length || 1;
-    const referenceQuestionsPerLetter = Math.floor(
-      totalQuestionsInInterval / distinctGabaritoLetters
-    );
-    const referenceLettersOverQuestions = distinctGabaritoLetters / totalQuestionsInInterval;
+    const referenceQuestionsPerLetter = hasAnyGabaritoLetter
+      ? Math.floor(totalQuestionsInInterval / distinctGabaritoLetters)
+      : 0;
+    const referenceLettersOverQuestions =
+      distinctGabaritoLetters > 0 ? distinctGabaritoLetters / totalQuestionsInInterval : 0;
 
     return {
       verticalStrokes,
@@ -887,8 +923,11 @@ export default function App() {
       gabaritoLetterCounts,
       totalGabaritoCount,
       distinctGabaritoLetters,
-      presentGabaritoLetters:
-        presentGabaritoLetters.length >= 2 ? presentGabaritoLetters : LETTERS,
+      presentGabaritoLetters: hasAnyGabaritoLetter
+        ? presentGabaritoLetters.length >= 2
+          ? presentGabaritoLetters
+          : LETTERS
+        : [],
       referenceQuestionsPerLetter,
       referenceLettersOverQuestions,
       hits,
@@ -1244,7 +1283,9 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Novo CARD: Referência (número de questões do intervalo dividido pelo número de letras pertencentes ao gabarito) */}
+                {/* Novo CARD: Referência (número de questões do intervalo dividido pelo número de letras pertencentes ao gabarito)
+                    Exibido SOMENTE quando existe um gabarito anexado com letras — o botão "Limpar Questões" remove o gabarito e este card desaparece */}
+                {stats.totalGabaritoCount > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-3.5 bg-white/90 border border-[#cfc8e8] rounded-xl px-5 py-3.5">
                   <div className="flex items-center gap-3">
                     <span
@@ -1284,6 +1325,7 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+                )}
               </div>
 
               {/* Linha divisória horizontal conforme a imagem */}
